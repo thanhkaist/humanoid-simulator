@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "humanoid-sim"
+version = "0.1.0"
+description = "Humanoid simulation + control stack for RL research (MuJoCo MJX, warp-first)"
+requires-python = ">=3.12"
+dependencies = [
+    "jax[cuda12]==0.11.0",
+    "mujoco==3.10.0",
+    "mujoco-mjx==3.10.0",
+    "mujoco-warp==3.10.0.2",
+    "gymnasium==1.3.0",
+    "jaxtyping",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+include = [
+    "robots*",
+    "sim*",
+    "controllers*",
+    "envs*",
+    "rewards*",
+    "randomization*",
+    "configs*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: long-running variants (nightly)",
+    "gpu: requires a GPU (warp impl)",
+]
