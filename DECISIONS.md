@@ -3,6 +3,57 @@
 Research-relevant design choices and their rationale. Newest first within
 each phase. See DESIGN.md for the full architecture.
 
+## Phase 2 (2026-07-19)
+
+**G1 joint-position gains ported verbatim from the Menagerie servos.**
+`configs/g1.py::g1_control_config`: kp=75 (hips/knees/waist/shoulders/
+elbows), kp=20 (ankles/wrists), kd=2 — the hardware-validated values the
+MJX scene shipped inside its `<position>` actuators, now applied by our
+software PD at physics rate (ctrl_decimation=1). The explicit-vs-implicit
+damping caveat from D4 did not bite at dt=0.004: the zero-action hold-pose
+smoke is stable under gravity. `action_scale=0.5` rad (joint_position),
+velocity/torque scaffolding defaults (4 rad/s, 0.25 of limit) are config
+values to be tuned per task, not physics claims.
+
+**Effective gains live in ControllerState (DR hook) — honored uniformly
+across all three joint-space modes.** `reset(robot, model, data, gain_scale)`
+stores `kp_eff = kp * gain_scale` (position/velocity) so per-env PD-gain
+randomization composes with in-graph auto-reset (the merged state carries
+the resampled gains). `JointTorqueController` stores `gain_scale` in
+`TorqueState` and multiplies it into `tau` in `compute_torques` — DESIGN.md
+§7's `actuator_gain` DR field is documented as a generic "PD gain
+multiplier (controller-side!)" consumed via `Controller.reset`, not a
+position-only concept, so torque mode must not silently drop it (caught by
+adversarial review: an earlier draft discarded `gain_scale` in torque mode
+with no warning — the exact silent-DR-degradation class the sim-to-real
+rules exist to prevent).
+
+**`make_controller` takes `physics_dt` — DESIGN.md §5.2 amended to match.**
+`ctrl_dt = physics_dt * ctrl_decimation` is needed at construction (integrator/
+filter coefficients are static), and nothing upstream of the registry has
+both `ctrl_decimation` (in `ControlConfig`) and `physics_dt` (in `SimConfig`)
+already combined. The Env constructor (Phase 4) is the sole caller and will
+pass `SimConfig.physics_dt` directly, so the two values cannot drift apart
+by construction; DESIGN.md's originally-documented 2-arg signature was
+adjusted rather than silently diverging from it.
+
+**Anti-windup: integrate-then-clamp** on the velocity-error integral
+(`clip(int + e*ctrl_dt, ±int_limit)`); integrator uses ctrl_dt, never
+physics or policy dt (three-rate rule).
+
+**`filter_cutoff_hz` validated at construction.** `0.0` is not `None` and
+would silently freeze `JointPositionController`'s target forever (the filter
+runs with coefficient 0); a negative value diverges geometrically. Both are
+now a hard `ValueError` at controller construction rather than a silent dead
+or exploding controller (caught by adversarial review).
+
+**Test-fixture lesson recorded: MJCF defaults to DEGREES.**
+The pendulum fixture initially omitted `<compiler angle="radian"/>`, so
+`range="-1.5 1.5"` compiled to ±1.5° and three controller tests "failed"
+while the controllers were exactly correct (PD converged to the clamped
+target to 5 decimal places). Any project-authored MJCF must set
+`angle="radian"` explicitly; the fixture now documents this inline.
+
 ## Phase 1 (2026-07-18)
 
 **Bake-off results — warp default confirmed (measured, not vendor numbers).**

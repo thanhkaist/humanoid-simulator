@@ -15,8 +15,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from typing import TYPE_CHECKING
+
 from configs.robot import RobotConfig
 from configs.sim import SimConfig
+
+if TYPE_CHECKING:
+    from configs.control import ControlConfig
 
 _REPO = Path(__file__).resolve().parent.parent
 
@@ -66,6 +71,37 @@ def g1_robot_config() -> RobotConfig:
         root_joint="floating_base_joint",
         default_pose="home",
         ee_sites=("left_palm", "right_palm"),
+    )
+
+
+def g1_control_config(
+    type: str = "joint_position", ctrl_decimation: int = 1
+) -> "ControlConfig":
+    """G1 control defaults for all three joint-space modes.
+
+    kp/kd for joint_position are the hardware-validated Menagerie MJX servo
+    gains (kp=75 for hips/knees/waist/shoulders/elbows, kp=20 for ankles and
+    wrists, kd=2 everywhere), ported verbatim when the position servos were
+    converted to torque motors (DECISIONS.md, D4). Velocity/torque values are
+    scaffolding defaults, tuned only enough for smoke tests.
+    """
+    from configs.control import (
+        ControlConfig,
+        JointPositionCfg,
+        JointTorqueCfg,
+        JointVelocityCfg,
+    )
+
+    kp_leg = (75.0, 75.0, 75.0, 75.0, 20.0, 20.0)  # hip x3, knee, ankle x2
+    kp_arm = (75.0, 75.0, 75.0, 75.0, 20.0, 20.0, 20.0)  # shoulder x3, elbow, wrist x3
+    kp = kp_leg + kp_leg + (75.0, 75.0, 75.0) + kp_arm + kp_arm  # legs, waist, arms
+
+    return ControlConfig(
+        type=type,
+        ctrl_decimation=ctrl_decimation,
+        joint_position=JointPositionCfg(kp=kp, kd=2.0, action_scale=0.5),
+        joint_velocity=JointVelocityCfg(kp=5.0, ki=0.0, action_scale=4.0, int_limit=1.0),
+        joint_torque=JointTorqueCfg(scale_mode="fraction_of_limit", action_scale=0.25),
     )
 
 

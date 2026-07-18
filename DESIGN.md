@@ -467,9 +467,13 @@ class OSCState:        kp_eff_posture: (B, nj); kd_eff_posture: (B, nj)
 ```python
 # controllers/registry.py
 def register_controller(name: str): ...     # decorator; import-time duplicate check
-def make_controller(cfg: ControlConfig, robot: Robot) -> Controller:
+def make_controller(cfg: ControlConfig, robot: Robot, physics_dt: float) -> Controller:
     """cfg.type in {'joint_position','joint_velocity','joint_torque',
-    'diff_ik','osc'}; KeyError lists registered names."""
+    'diff_ik','osc'}; KeyError lists registered names. physics_dt is required
+    to derive the static ctrl_dt = physics_dt * cfg.ctrl_decimation that
+    integrators/filters use (§5.4) — the Env constructor is the sole caller
+    and passes SimConfig.physics_dt, so the two never drift (Phase 2,
+    DECISIONS.md)."""
 ```
 
 Envs touch only the protocol (`action_size`/`action_terms` propagate the
