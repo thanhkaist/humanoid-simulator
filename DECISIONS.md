@@ -5,6 +5,20 @@ each phase. See DESIGN.md for the full architecture.
 
 ## Phase 1 (2026-07-18)
 
+**Bake-off results — warp default confirmed (measured, not vendor numbers).**
+G1 scene, passive stepping, single RTX 5090 shared with another job
+(CUDA_VISIBLE_DEVICES=3, preallocation off — treat numbers as lower bounds):
+warp 0.91M env-steps/s @ B=1024 and 1.87M @ B=4096; jax impl 72k @ B=1024
+(warp is ~12.6x at equal batch); jax-CPU reference 2.3k @ B=8. Donation
+costs nothing under warp (no CUDA-graph recapture observed) -> keep
+`donate_argnums=(0,)` and `graph_mode='warp'` as defaults. Run-to-run
+bitwise: TRUE on jax+CPU, FALSE on both GPU impls — the scoped determinism
+guarantee is empirically confirmed. jax<->warp parity: max |qpos| drift
+0.026 rad over 100 contact-rich passive steps (different contact-solver
+internals; qualitative agreement). Reward-level parity on real tasks is the
+meaningful criterion and becomes a Phase-4 check, per MuJoCo Playground's
+approach. Baseline seeded at benchmarks/baselines/rtx5090-shared.jsonl.
+
 **Backend: MJX with `impl` as config; warp primary, jax reference.**
 Program decision (manipulation-first, throughput preferred, CPU-only testing
 relaxed). `impl='warp'` is the training and primary-test backend;
