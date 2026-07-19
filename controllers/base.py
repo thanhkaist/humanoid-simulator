@@ -48,6 +48,21 @@ class JointCommand:
     target: Float[Array, "B nj"]
 
 
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class EffectorCommand:
+    """Task-space command; K = number of configured effector tasks, in
+    declared config order (not priority order).
+
+    Position-only tasks carry an identity quat in ``quat`` (statically
+    ignored per config mode); orientation-only tasks carry the current
+    position in ``pos``. World frame throughout.
+    """
+
+    pos: Float[Array, "B K 3"]
+    quat: Float[Array, "B K 4"]  # (w, x, y, z)
+
+
 @runtime_checkable
 class Controller(Protocol):
     """See module docstring for the full contract."""
@@ -106,3 +121,10 @@ def finalize_torques(robot: Robot, tau_canonical: Float[Array, "B nj"]) -> Float
     non-negotiable: actuator order may be any permutation of canonical)."""
     tau = robot.to_actuator_order(tau_canonical)
     return jnp.clip(tau, -robot.torque_limit, robot.torque_limit)
+
+
+def require_block(block, name: str, cfg_type: str):
+    """Hard error if a controller's mode-specific config block is missing."""
+    if block is None:
+        raise ValueError(f"control.type='{cfg_type}' requires the '{name}' config block")
+    return block

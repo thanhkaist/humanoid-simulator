@@ -55,23 +55,34 @@ def quat_from_mat3(m: Float[Array, "... 3 3"]) -> Float[Array, "... 4"]:
     m20, m21, m22 = m[..., 2, 0], m[..., 2, 1], m[..., 2, 2]
     tr = m00 + m11 + m22
 
-    # Four candidate constructions; the numerically stable one has the
-    # largest pivot. Clamp sqrt args to keep all four finite everywhere.
-    def s(x: jnp.ndarray) -> jnp.ndarray:
-        return jnp.sqrt(jnp.maximum(x, 1e-12))
+    # Four candidate constructions (Shepperd's method); the numerically
+    # stable one has the largest pivot. Each branch's off-diagonal terms
+    # MUST be divided by its scale factor S (4w, 4x, 4y, or 4z) -- e.g.
+    # m21-m12 = 4*w*x exactly, not 4*w*x*S, so dividing by S recovers x
+    # (up to the branch's own overall sign, which is irrelevant: Shepperd's
+    # method may yield +-q per branch, fixed up by the final w>=0 flip).
+    # Omitting this division (an earlier version of this function did)
+    # silently returns a wrongly-scaled quaternion -- caught by the Phase-3
+    # Jacobian finite-difference test, see DECISIONS.md.
+    def scale(x: jnp.ndarray) -> jnp.ndarray:
+        return 2.0 * jnp.sqrt(jnp.maximum(x, 1e-12))
 
+    s_w = scale(1.0 + tr)  # = 4w
     q_w = jnp.stack(
-        [s(1.0 + tr), m21 - m12, m02 - m20, m10 - m01], axis=-1
-    )  # pivot w
+        [0.25 * s_w, (m21 - m12) / s_w, (m02 - m20) / s_w, (m10 - m01) / s_w], axis=-1
+    )
+    s_x = scale(1.0 + m00 - m11 - m22)  # = 4x
     q_x = jnp.stack(
-        [m21 - m12, s(1.0 + m00 - m11 - m22), m01 + m10, m02 + m20], axis=-1
-    )  # pivot x
+        [(m21 - m12) / s_x, 0.25 * s_x, (m01 + m10) / s_x, (m02 + m20) / s_x], axis=-1
+    )
+    s_y = scale(1.0 - m00 + m11 - m22)  # = 4y
     q_y = jnp.stack(
-        [m02 - m20, m01 + m10, s(1.0 - m00 + m11 - m22), m12 + m21], axis=-1
-    )  # pivot y
+        [(m02 - m20) / s_y, (m01 + m10) / s_y, 0.25 * s_y, (m12 + m21) / s_y], axis=-1
+    )
+    s_z = scale(1.0 - m00 - m11 + m22)  # = 4z
     q_z = jnp.stack(
-        [m10 - m01, m02 + m20, m12 + m21, s(1.0 - m00 - m11 + m22)], axis=-1
-    )  # pivot z
+        [(m10 - m01) / s_z, (m02 + m20) / s_z, (m12 + m21) / s_z, 0.25 * s_z], axis=-1
+    )
 
     pivots = jnp.stack([tr, m00, m11, m22], axis=-1)
     best = jnp.argmax(pivots, axis=-1)[..., None]

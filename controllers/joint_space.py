@@ -27,6 +27,7 @@ from controllers.base import (
     JointCommand,
     broadcast_param,
     finalize_torques,
+    require_block,
 )
 from controllers.registry import register_controller
 from robots.robot import Robot
@@ -246,28 +247,22 @@ class JointTorqueController:
 # ------------------------------------------------------------------ factories
 
 
-def _require(block, name: str, cfg_type: str):
-    if block is None:
-        raise ValueError(f"control.type='{cfg_type}' requires the '{name}' config block")
-    return block
-
-
 @register_controller("joint_position")
 def _make_joint_position(cfg: ControlConfig, robot: Robot, ctrl_dt: float):
     return JointPositionController(
-        _require(cfg.joint_position, "joint_position", cfg.type), robot, ctrl_dt
+        require_block(cfg.joint_position, "joint_position", cfg.type), robot, ctrl_dt
     )
 
 
 @register_controller("joint_velocity")
 def _make_joint_velocity(cfg: ControlConfig, robot: Robot, ctrl_dt: float):
     return JointVelocityController(
-        _require(cfg.joint_velocity, "joint_velocity", cfg.type), robot, ctrl_dt
+        require_block(cfg.joint_velocity, "joint_velocity", cfg.type), robot, ctrl_dt
     )
 
 
 @register_controller("joint_torque")
 def _make_joint_torque(cfg: ControlConfig, robot: Robot, ctrl_dt: float):
     return JointTorqueController(
-        _require(cfg.joint_torque, "joint_torque", cfg.type), robot, ctrl_dt
+        require_block(cfg.joint_torque, "joint_torque", cfg.type), robot, ctrl_dt
     )
