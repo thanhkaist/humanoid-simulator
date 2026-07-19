@@ -82,6 +82,7 @@ class Robot:
     _body_ids: dict[str, int] = field(repr=False)
     _site_ids: dict[str, int] = field(repr=False)
     _sensor_slices: dict[str, tuple[int, int]] = field(repr=False)
+    _nominal_site_pos: dict[str, Float[Array, "3"]] = field(repr=False)
     sim: "MjxSim | None" = None
 
     # ------------------------------------------------------------------ build
@@ -268,6 +269,19 @@ class Robot:
             if mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, b)
         }
 
+        # Precompute each ee_site's world position at the canonical default
+        # pose via plain-MuJoCo kinematics (host-side, once, never re-run):
+        # a fixed anchor a Task can read without forward-kinematics-on-data,
+        # which it structurally cannot refresh itself (Task.reset only edits
+        # qpos/qvel; the ENV calls sim.forward afterwards).
+        nominal_data = mujoco.MjData(m)
+        nominal_data.qpos[:] = default_qpos
+        mujoco.mj_kinematics(m, nominal_data)
+        nominal_site_pos = {
+            name: jnp.asarray(nominal_data.site_xpos[site_ids[name]], jnp.float32)
+            for name in cfg.ee_sites
+        }
+
         return Robot(
             mj_model=m,
             cfg=cfg,
@@ -291,6 +305,7 @@ class Robot:
             _body_ids=body_ids,
             _site_ids=site_ids,
             _sensor_slices=sensor_slices,
+            _nominal_site_pos=nominal_site_pos,
             sim=sim,
         )
 
@@ -378,6 +393,16 @@ class Robot:
         self._need_sim()
         return self.sim.site_pose(data, self._site_ids[name])  # type: ignore[union-attr]
 
+    def nominal_site_pos(self, name: str) -> Float[Array, "3"]:
+        """World-frame position of a named ``ee_sites`` site at the robot's
+        canonical default pose (``default_qpos``) -- a fixed, precomputed
+        anchor, NOT read from any live ``data``. Use this wherever a task
+        needs a "rest position" reference during ``reset``/``auto_reset``:
+        those hooks only edit qpos/qvel (the ENV calls ``sim.forward``
+        afterwards), so reading ``site_pose(data, ...)`` there returns stale
+        forward-kinematics from before the just-written qpos."""
+        return self._nominal_site_pos[name]
+
     # ------------------------------------------------------ dynamics (via sim)
 
     def _need_sim(self) -> None:
@@ -395,6 +420,12 @@ class Robot:
         """World-frame site Jacobian, rows [linear(3); angular(3)]."""
         self._need_sim()
         return self.sim.site_jacobian(model, data, self._site_ids[name])  # type: ignore[union-attr]
+
+    def site_vel(self, model: "mjx.Model", data: SimData, name: str) -> Float[Array, "B 6"]:
+        """World-frame site spatial velocity [linear(3); angular(3)] = J @ qvel.
+        No dedicated MJX field exists for this; computed via the Jacobian."""
+        jac = self.site_jacobian(model, data, name)
+        return jnp.einsum("bij,bj->bi", jac, data.qvel)
 
     def bias_forces(self, data: SimData) -> Float[Array, "B nv"]:
         """qfrc_bias: Coriolis + centrifugal + gravity (consumed by OSC)."""

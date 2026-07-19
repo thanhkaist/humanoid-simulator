@@ -71,6 +71,8 @@ def g1_robot_config() -> RobotConfig:
         root_joint="floating_base_joint",
         default_pose="home",
         ee_sites=("left_palm", "right_palm"),
+        contact_sensors=("left_foot_touch", "right_foot_touch"),
+        contact_force_threshold=1.0,
     )
 
 

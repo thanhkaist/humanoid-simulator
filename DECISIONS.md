@@ -3,6 +3,257 @@
 Research-relevant design choices and their rationale. Newest first within
 each phase. See DESIGN.md for the full architecture.
 
+## Phase 4 (2026-07-19)
+
+**Test-suite performance note (not a Phase-4 bug): `test_g1_site_jacobian_vs_fd`
+(Phase 3, unchanged) takes ~35-60 minutes wall-clock, not because it's
+broken but because its finite-difference loop calls `MjxSim.forward`
+directly, ~70 times, with no enclosing `jax.jit`.** `MjxSim.forward`/
+`site_jacobian`/`mass_matrix` are plain `jax.vmap`-wrapped methods, never
+`@jax.jit`-decorated themselves — in the real Env path they're absorbed
+into the adapters'/`train_collector.py`'s outer `jax.jit(env.reset)`/
+`jax.jit(env.step)` and compiled once; this FD test instead calls
+`sim.forward` in a raw Python loop, so every call re-dispatches G1's full
+physics pass (kinematics + collision + constraint solve) eagerly with no
+fusion/caching. Discovered while investigating an apparent hang during
+adversarial-review test verification (instrumented a standalone probe
+script, confirmed steady ~100s/call with correct results, no actual stall,
+no memory/IO pressure — `robot.site_jacobian` itself, a much smaller
+computation, took 1.7s). Not fixed here (test is correct, unrelated to this
+phase's diff, and CI-worthiness of a faster jitted variant is a test-suite
+maintenance task, not a Phase-4 deliverable) — flagged for whoever next
+touches `tests/test_task_space.py` to consider wrapping the FD loop's
+`sim.forward` calls in `jax.jit` for a faster CI suite.
+
+**Adversarial review (Workflow tool, 4 lenses — control math/JAX semantics,
+CLAUDE.md non-negotiables, DESIGN.md contract fidelity, reward-hacking —
+each finding independently verified by 3 skeptics): 13 of 13 raw findings
+confirmed real; 12 fixed, 1 documented (not structurally changed).** Fixed:
+1. `envs/manipulation/reach.py::_sample_state`/`update` read the reach
+   workspace's "rest position" anchor via `robot.site_pose(data, cfg.site)
+   [0, :3]` — batch row 0 only (every other env's mid-episode resampled
+   goal was silently anchored to env 0's arbitrary hand position, a
+   batch-independence violation), AND on data that was just qpos-edited but
+   not yet `forward()`-ed (a `Task` structurally cannot call `sim.forward`;
+   the value read was stale kinematics from *before* the write). Fixed by
+   adding `Robot.nominal_site_pos(name)`: each `ee_sites` site's world
+   position at `default_qpos`, precomputed once at `Robot.build()` via
+   plain-MuJoCo `mj_kinematics` (host-side, never re-run) — a fixed anchor
+   that needs no live `data` at all, closing both bugs at once and matching
+   the task's own stated intent ("near its resting position") more
+   literally than either buggy attempt did.
+2. `envs/obs_spec.py::compute`/`_apply_noise` passed the (B,)-shaped
+   per-env `noise_key` straight into `jax.random.fold_in`/`normal`/`uniform`
+   with no `jax.vmap` — a hard crash the first time any task actually
+   enables observation noise (dormant only because no reference task sets
+   `NoiseConfig` on a term yet). Fixed by vmapping every sampling call over
+   the batched key, matching the pattern already used correctly everywhere
+   else keyed per-env state is consumed. Relatedly, both cold `Env.reset()`
+   and every in-graph auto-reset computed the new episode's first
+   observation with `noise_key=None` instead of a real `OBS_NOISE` key —
+   fixed by deriving one via `step_key(..., episode, step=0)` exactly like
+   every other per-episode stream, gated on `cfg.obs_noise_enable`.
+3. `LatencyState.obs_delay`/`act_delay` were hardcoded to zero at every
+   reset regardless of `LatencyConfig.obs_delay_range`/`act_delay_range` —
+   the config knobs existed but nothing ever sampled from them (unlike
+   `DRState`'s fields, which are genuinely shape-only-by-design with a
+   documented Phase-5 hook). Added `sample_latency_delays` (`envs/
+   latency.py`), wired into both reset paths using the same `DOMAIN_
+   RANDOMIZATION`-stream key already drawn for `sample_gain_scale` (folded
+   with a distinguishing tag for stream isolation). With the Phase-4 default
+   `(0, 0)` range this is behaviorally identical to before — the knob just
+   isn't dead anymore if a task ever sets a nonzero range.
+4. `GymnasiumVectorAdapter.reset(seed=...)` silently had no effect: `Env.
+   reset` discards its `rng` argument by design (every PRNG stream derives
+   from `EnvConfig.seed`, fixed at construction, never from an ad-hoc reset
+   key). A Gymnasium-API caller doing a seed-sweep via `adapter.reset(seed=
+   s)` got bit-identical trajectories for every `s`, silently. This is a
+   real architectural constraint (per-call reseeding would require the seed
+   to be a *traced* input to a jitted graph, not a Python-level closure
+   value) rather than a one-line bug, so the fix is to fail loudly instead
+   of silently ignoring it: `reset(seed=...)` now raises, directing callers
+   to construct a new `Env`/adapter with the desired `SeedConfig`.
+5. `ReachConfig`'s goal-orientation sampling half-range (`±0.3` rad) was a
+   literal inside `_sample_goal` instead of a config field (CLAUDE.md: "no
+   magic numbers"). Added `ReachConfig.goal_ori_range: float = 0.3`.
+6. `last_action` `ObsTerm`s in all three tasks declared size `robot.nu`,
+   but `ctx.last_action` is actually `Controller.action_size` — equal for
+   joint-space controllers (coincidentally masking the bug) but NOT for
+   `diff_ik`/`osc` (task-space dims, e.g. 6 for one pose task), which both
+   `manipulation_reach` and `loco_manipulation_walk_hold` support and
+   `test_smoke.py` exercises. `ObsSpec.deployable_size`/the Gymnasium
+   adapter's declared observation-space shape would silently desync from
+   the real concatenated array width. Fixed by widening the `Task.obs_terms`
+   Protocol to `obs_terms(self, robot, action_size)` (called from `Env.
+   __init__` after the controller is built, so `action_size` is already
+   known) and sizing `last_action` from it instead of `robot.nu`.
+7. **Reward-hacking, `feet_air_time` gate:** gated on the norm of the FULL
+   `[vx, vy, yaw_rate]` command instead of translational velocity only, so
+   a pure-yaw command (vx=vy=0, yaw_rate sampled independently every
+   resample) alone opened the gate — farmable by taking showy in-place hops
+   while spinning, with zero commanded translation. Fixed in both
+   `locomotion/velocity_track.py` and `loco_manipulation/walk_hold.py` to
+   gate on `command.velocity[:, :2]`'s norm only.
+8. **Reward-hacking, `reach` success/hold-streak dodge:** `hold_steps`
+   reset to `0` on every step the effector was outside tolerance, so a
+   policy could dodge in and out of the tolerance zone to keep collecting
+   `success_bonus` at the CURRENT (already-solved) goal indefinitely without
+   ever accumulating the consecutive streak needed to trigger resampling
+   onto a new, possibly-harder goal. Fixed: `hold_steps` is now monotonic
+   (never decreases within a goal's lifetime; resets only when the goal
+   actually changes), removing the incentive to dodge.
+9. **Reward-hacking, sign safety:** nothing structurally distinguished a
+   reward term from a penalty (magnitude-only) term, and `scripts/
+   train_collector.py`'s demo weight dict assigned a uniform `+1.0` to
+   every registered term — silently turning every documented penalty
+   (torque, action-rate, vertical bounce, wobble, joint-limit proximity,
+   joint-vel, hand-vel) into a *reward* for more of that behavior, with no
+   error. Added `RewardTerm.penalty: bool = False`; `RewardManager` now
+   rejects a positive weight on a `penalty=True` term and a negative weight
+   on a `penalty=False` term. All regularizer-sourced terms across the
+   three tasks are now marked `penalty=True`; `train_collector.py` derives
+   its default weight sign from the flag instead of a blanket `+1.0`.
+
+**Documented, not changed: `loco_manipulation_walk_hold`'s hand-tracking and
+locomotion reward families are summed with no coupling** (adversarial
+review, reward-hacking lens). A policy could in principle max out hand-
+tracking + most regularizers by freezing posture and under-weighting the
+velocity command, since nothing makes "hold" success contingent on "walk"
+success. This is standard practice for additively-decomposed loco-
+manipulation rewards in the literature (both objectives are meant to be
+simultaneously achievable, not multiplicatively gated), and a structural
+fix (e.g. multiplicative coupling) is a genuine reward-design research
+decision with its own failure modes (harder optimization, loss of partial-
+credit shaping) — not a bug with an obvious correct fix. Flagged per
+CLAUDE.md ("if a term is trivially exploitable, say so") rather than
+speculatively restructured; revisit if training runs actually show a
+stand-and-hold local optimum.
+
+**Stale editable install silently namespace-packaged three of our own
+packages — a real footgun, not a code bug, but it broke `scripts/
+train_collector.py` outright.** Running the script directly (`python
+scripts/train_collector.py ...`) failed with `KeyError: "unknown controller
+type 'joint_position'; registered: ()"`, yet manually replaying the exact
+same import sequence via `python -c "..."` from the repo root never
+reproduced it. Root cause: `pip install -e .`'s generated finder
+(`__editable___humanoid_sim_*_finder.py`) had gone stale relative to the
+current package layout and listed `controllers`, `rewards`, and
+`randomization` in **both** its regular-package `MAPPING` *and* its
+namespace-portion `NAMESPACES` dict. Python's default `PathFinder` resolves
+`NAMESPACES` entries before ever falling through to the editable install's
+custom (and correct) `MetaPathFinder`, so any process whose `sys.path[0]`
+isn't the repo root itself (i.e. any script run by path, `scripts/*.py`
+included — `sys.path[0]` is then the script's own directory) imported these
+three packages as empty PEP 420 namespace packages: no `__init__.py` ever
+executes, so the `@register_controller`/`@register_task` decorator
+side-effects in `controllers/joint_space.py`, `controllers/registrations.py`,
+etc. never ran. `python -c` from the repo root never hit this because
+`sys.path[0] == ''` (cwd) resolves the *regular* package directly, before
+`PathFinder` ever needs to fall back to namespace accumulation — which is
+exactly why the bug looked "unreproducible" under manual `-c` testing but
+was 100% reproducible running the actual script. `pytest` is unaffected
+(rootdir insertion puts the repo root ahead of the namespace fallback too),
+which is why every test suite stayed green throughout. **Fix: re-run
+`pip install -e . --no-deps`** to regenerate the finder against the current
+directory tree; confirmed the regenerated `NAMESPACES` dict no longer
+contains `controllers`/`rewards`/`randomization`. **Standing rule: re-run
+`pip install -e .` after adding or removing any top-level package
+directory** (not needed for new files inside an existing package) — this is
+a real, silent-failure-prone gap in the dev workflow, not something to code
+around.
+
+**`mjx.Data` has no `.where()` method (installed mujoco-mjx 3.10.0) —
+supersedes the Phase-1 D-note that assumed a unified `Data.where` reset
+API.** In-graph auto-reset (`Env.step`'s continue/reset merge) uses plain
+`jax.tree_util.tree_map(jnp.where, cont_state, reset_state)` instead. This
+is correct and sufficient for `impl='jax'` (the only backend Phase 4 tests
+against). **Update (adversarial review, same day): exercised `impl='warp'`
+directly** (arm fixture + `ToyTask`, RTX 5090) and confirmed the generic
+merge genuinely breaks on the very first auto-reset —
+`ValueError: Incompatible shapes for broadcasting: shapes=[(4,), (48,), (48,)]`
+— from non-batched scratch arrays (naconmax-sized contact buffers) inside
+`mjx.Data`'s warp-backend `_impl`. `Env.__init__` now raises
+`NotImplementedError` at construction if `sim.cfg.impl == "warp"`, rather
+than letting this crash deep inside a jitted step the first time any env in
+the batch resets. Implementing a warp-aware merge (only `jnp.where` the
+leaves whose leading dim is genuinely `B`, pass the rest through from
+`cont`) is future work once `impl='warp'` is back in scope; until then this
+is a loud, documented gap, not a silent one.
+
+**Grasp is out of scope for the Phase-4 manipulation reference task.**
+`manipulation_reach` implements reach-to-pose only (`rewards/tracking.py`'s
+`track_effector_position`/`track_effector_orientation` +
+`effector_success_bonus`); no gripper/hand actuation or grasp-success
+criterion. DESIGN.md's manipulation family is broader, but a minimal
+reference per task family is the stated Phase-4 bar and reach alone already
+exercises the full task-space-controller-through-Env path. Grasp (contact-
+rich, needs its own reward shaping and almost certainly its own termination
+criteria) is deferred to whichever future phase adds dexterous/contact-rich
+manipulation tasks.
+
+**`manipulation_reach` uses G1's normal floating base, not a welded
+pelvis.** DESIGN.md's manipulation-task sketch says "pelvis welded"; this
+implementation instead relies on posture-hold (DiffIK/OSC nullspace, or the
+joint-space controllers' PD-to-default for the untasked joints) plus the
+same fall-detection termination as locomotion (base height / tilt) to keep
+the robot upright, and reuses that termination verbatim. Welding requires
+either a separate MJCF variant (breaking the "one canonical model per
+robot" rule) or runtime model surgery neither `Robot` nor `MjxSim` currently
+support; posture-hold is sufficient for a reach task and avoids both. If a
+future task genuinely needs a fixed base (e.g. a tabletop manipulation
+benchmark), add a weld as an explicit, separately-loaded robot variant
+rather than mutating the canonical G1 asset.
+
+**Termination is height/tilt-based ("did the robot fall") for every Phase-4
+task, not contact-based ("did something forbidden touch the ground").**
+The new foot touch sensors feed `feet_air_time_reward` (a shaping term) and
+the privileged `foot_contact` observation, but no task terminates on e.g. a
+knee or hand touching the ground. This matches DESIGN.md's stated Phase-4
+scope (three minimal reference tasks) and keeps termination logic identical
+and reusable across all three tasks (`walk_hold` reuses locomotion's
+fall-detection verbatim, `reach` reuses it too). A contact-based
+"catastrophic fall" termination (e.g. non-foot body touching ground) is a
+natural Phase-5+ addition once more contact sensors are needed for other
+reasons anyway.
+
+**Curriculum plumbing exists but is inert.** `TaskState.curriculum` is
+threaded through `reset`/`update`/`auto_reset` (surviving episode
+boundaries per `default_auto_reset`'s contract) in all three tasks, always
+initialized to zero and never modified. This is deliberate scaffolding, not
+a stub to silently ship broken: the shared `TaskState` schema (one shape for
+all tasks) needed a designated slot for curriculum state from the start
+(CLAUDE.md's "build in from the start, don't retrofit" for sim-to-real/
+RL-adjacent hooks), and every consumer (auto-reset, obs, reward) already
+correctly treats it as opaque `Any`. Actually driving it (e.g. resampling
+command ranges or shrinking tolerances based on `curriculum`) is future
+work; nothing currently reads it besides passthrough.
+
+**Domain randomization (`DRState`) ships shape-only in Phase 4: always
+`model_fields={}`, always `gain_scale=ones`.** `RandomizationConfig` defaults
+`enable=False` with every per-field range `None`. `MjxSim.bind({})` already
+returns the nominal model unchanged and `Controller.reset(..., gain_scale=
+ones)` already means "no gain randomization" (both from Phases 1-3), so the
+full `EnvState`/reset/auto-reset plumbing for DR is in place and exercised
+every step — Phase 5 only needs to change what `sample_model_fields`/
+`sample_gain_scale` return, never the plumbing that carries the result.
+Likewise `LatencyConfig` defaults to zero-depth ring buffers (`obs_delay_
+range=(0,0)`, `act_delay_range=(0,0))`, so the buffer/read/push mechanism is
+live and tested but a no-op until a task or config opts into nonzero
+latency.
+
+**G1 foot touch sensors were reading zero force until the sensor *site*
+geometry was enlarged to match the actual foot-sole collision geoms.** The
+Menagerie asset's `left_foot`/`right_foot` sites were 5 mm reference-point
+spheres at the ankle; MuJoCo's `<touch>` sensor zone is the site's own
+geometry, which never overlapped the real sole-collision capsules
+(~6x8 cm) despite genuine ground contact (`ncon > 0`, confirmed via direct
+`mj_step` inspection). Fixed by enlarging both sites to boxes
+(`size="0.05 0.07 0.02"`, covering the sole footprint) in
+`robots/g1/make_torque_variant.py`, which regenerates `g1_mjx_torque.xml`/
+`scene_mjx_torque.xml`; verified ~74 N per foot at the home standing pose
+post-fix. `configs/g1.py` wires `contact_sensors=("left_foot_touch",
+"right_foot_touch")`, `contact_force_threshold=1.0`.
+
 ## Phase 3 (2026-07-19)
 
 **Adversarial review (3 lenses, all findings fully verified): 3 distinct

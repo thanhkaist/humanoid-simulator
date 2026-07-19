@@ -35,7 +35,13 @@ functional core is unchanged. `impl='jax'` is retained as the correctness/
 determinism reference and CPU fallback. Both live behind one
 `SimConfig.impl` field; the rules that keep them interchangeable: **public
 `mjx.*` functions only**, contacts read **exclusively via MJCF sensors**, and
-the SimData reset merge via the unified `Data.where` API (§9.3).
+the SimData reset merge via the unified `Data.where` API (§9.3). **Amended,
+Phase 4:** `mjx.Data` has no `.where()` method in mujoco-mjx 3.10.0 (the
+pinned version); this API does not exist, not merely "unused." Auto-reset
+uses plain `tree_map(jnp.where)` instead, which is correct under `impl=
+'jax'` but confirmed broken under `impl='warp'` (non-batched scratch arrays
+inside `Data`'s warp-backend `_impl`) — `Env` currently raises at
+construction if `impl='warp'` is selected. See DECISIONS.md, Phase 4.
 
 **D3 — Functional core / stateful shell.** The env core is a pure
 `step(EnvState, action) → (EnvState, …)` suitable for `jax.jit` and `lax.scan`;
@@ -285,9 +291,13 @@ MJX API notes baked in from verification (no longer open):
   convexified at MuJoCo compile time as usual — concave geometry still needs
   convex decomposition at the model level).
 - **Warp-impl operational facts** (verified against mujoco-warp 3.10.0.2):
-  batched partial resets must use the unified `data.where(done, reset_data)`
-  — generic `tree_map(jnp.where)` does not work on warp's Data (§9.3);
-  keyframes are not device-resident under warp (read `key_qpos` from the host
+  batched partial resets must use a warp-aware merge — generic
+  `tree_map(jnp.where)` does not work on warp's Data (§9.3); **however, no
+  `data.where(...)` API actually exists on the installed `mjx.Data`
+  (confirmed Phase 4, DECISIONS.md) — this was a design-time assumption, not
+  a verified API. A warp-aware merge is unimplemented; `Env` raises at
+  construction under `impl='warp'` until one exists.** Keyframes are not
+  device-resident under warp (read `key_qpos` from the host
   mjModel at init — already our design); **naconmax/njmax overflow only
   prints a kernel warning and silently drops contacts/constraints** —
   `MjxSim` therefore tracks `nacon`/`nefc` saturation and surfaces it in
@@ -806,7 +816,10 @@ autotuning) — opt-in because the flag's cost on MJX's scatter ops is real
 class Task(Protocol):
     supported_controllers: frozenset[str]   # validated at env build; unsupported
                                             # combos fail loudly at construction
-    def obs_terms(self, robot: Robot) -> tuple[ObsTerm, ...]: ...
+    def obs_terms(self, robot: Robot, action_size: int) -> tuple[ObsTerm, ...]: ...
+        # action_size = the ACTIVE controller's action width (not robot.nu --
+        # diff_ik/osc act in task space); needed to size any last_action term
+        # correctly (Phase 4 adversarial review, DECISIONS.md)
     def reward_terms(self, robot: Robot) -> tuple[RewardTerm, ...]: ...
 
     def reset(self, robot: Robot, data: SimData, key: PRNGKey_batched
@@ -841,6 +854,7 @@ class Task(Protocol):
 class RewardTerm:
     name: str
     fn: Callable[[Robot, StepContext], Float[Array, "B"]]   # UNWEIGHTED
+    penalty: bool = False   # magnitude-only term; RewardManager requires weight <= 0
     # fn docstring MUST state sign and intent:
     # "Positive; exp(-|v_xy - cmd|^2/sigma^2). Rewards tracking commanded planar velocity."
 
@@ -848,7 +862,10 @@ class RewardTerm:
 class RewardManager:
     def __init__(self, terms, weights: Mapping[str, float],
                  policy_dt: float, scale_by_dt: bool = True):
-        """Validates every term has a weight and no unknown weight keys.
+        """Validates every term has a weight and no unknown weight keys, AND
+        that each weight's sign matches its term's `penalty` flag (added
+        Phase 4, adversarial review: a uniform-weight demo script had
+        silently turned every penalty into a reward with no error).
         scale_by_dt=True: total *= policy_dt (weights invariant to decimation
         changes — recorded in DECISIONS.md)."""
     term_names: tuple[str, ...]                       # static metadata
@@ -932,9 +949,10 @@ step(state, action):                              # pure; donated at the jit bou
   cont_state  = EnvState(data, cs, task, state.dr, latency, state.episode,
                          state.step_count + 1, action)
   state'    = merge_done(done, cont_state, reset_state)
-              # ordinary EnvState leaves: tree_map(where); the SimData leaf
-              # goes through the unified data.where(done, reset_data) API —
-              # REQUIRED under impl='warp' (tree_map(jnp.where) breaks there)
+              # implemented as plain tree_map(where) over the WHOLE EnvState
+              # (no data.where(...) API exists on mjx.Data -- Phase 4 finding,
+              # DECISIONS.md); correct under impl='jax', confirmed broken
+              # under impl='warp' (Env raises at construction there for now)
 
   # obs contract: rows where done is False are BITWISE final_obs (no recompute,
   # no second noise draw); reset rows get the new episode's first obs, noised
