@@ -6,9 +6,11 @@ RewardManager abstractions on G1 -- scaffolding, not a tuned benchmark
 Simplifications recorded in DECISIONS.md: no non-foot-contact termination
 (no torso/knee touch sensors are wired; base height + tilt already catch
 the standard fall modes used by most legged-locomotion RL codebases), no
-push/DR privileged terms (Phase 5 wires the push mechanism and DR model
-fields; there is nothing to expose yet), no adaptive curriculum
-(``TaskState.curriculum`` is carried but never updated).
+adaptive curriculum (``TaskState.curriculum`` is carried but never
+updated). Push (``push_vel``) is a task-level privileged term below; DR
+model fields (``ctx.dr.model_fields``) are attached generically by
+``Env.__init__`` whenever configured, not by any task (Phase 5,
+DECISIONS.md).
 """
 
 from __future__ import annotations
@@ -110,6 +112,9 @@ class LocomotionVelocityTrack:
         def foot_contact(robot: Robot, ctx: StepContext) -> Float[Array, "B 2"]:
             return robot.contact_flags(ctx.data).astype(jnp.float32)
 
+        def push_vel(robot: Robot, ctx: StepContext) -> Float[Array, "B 3"]:
+            return ctx.dr.push.push_vel
+
         return (
             ObsTerm("base_ang_vel", 3, base_ang_vel),
             ObsTerm("gravity_in_base", 3, gravity),
@@ -119,6 +124,7 @@ class LocomotionVelocityTrack:
             ObsTerm("last_action", action_size, last_action),
             ObsTerm("base_lin_vel", 3, base_lin_vel, privileged=True),
             ObsTerm("foot_contact", 2, foot_contact, privileged=True),
+            ObsTerm("push_vel", 3, push_vel, privileged=True),
         )
 
     def reward_terms(self, robot: Robot) -> tuple[RewardTerm, ...]:

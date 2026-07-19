@@ -25,11 +25,19 @@ from envs.latency import (
     reset_latency_state,
     sample_latency_delays,
 )
-from envs.obs_spec import ObsSpec
+from envs.obs_spec import ObsSpec, ObsTerm
 from envs.rng import Stream, env_indices, episode_key, step_key
 from envs.task import Task
 from envs.types import EnvState, Obs, StepContext, TaskState
-from randomization.model_dr import DRState, sample_gain_scale, sample_model_fields
+from randomization.model_dr import (
+    DRState,
+    dr_field_names,
+    dr_model_fields_size,
+    effective_push_config,
+    sample_dr_state,
+    validate_randomization_config,
+)
+from randomization.pushes import apply_push, reschedule_push
 from rewards.manager import RewardManager
 
 if TYPE_CHECKING:  # avoid a runtime dependency on configs.env (which depends on envs.latency)
@@ -75,6 +83,21 @@ class Env:
                 "merge is untested/broken against mjx.Data's warp-backend "
                 "layout (see DECISIONS.md, Phase 4). Use impl='jax' for now."
             )
+        expected_dr_fields = dr_field_names(cfg.randomization)
+        if sim.dr_fields != expected_dr_fields:
+            raise ValueError(
+                f"sim was constructed with dr_fields={sim.dr_fields}, but "
+                f"cfg.randomization implies dr_field_names(...)={expected_dr_fields}; "
+                "reconstruct MjxSim with matching dr_fields=dr_field_names(cfg.randomization) "
+                "-- the DR field SET is fixed at Sim construction (a reconfiguration "
+                "recompiles), it cannot be inferred or changed at Env construction time."
+            )
+        validate_randomization_config(cfg.randomization)
+        if effective_push_config(cfg.randomization).enable and robot.root_v_adr < 0:
+            raise ValueError(
+                "cfg.randomization.push.enable=True requires a robot with a free/root "
+                f"joint (the push kicks qvel[root_lin]); '{robot.cfg.name}' has a fixed base."
+            )
 
         self.robot = robot
         self.sim = sim
@@ -92,7 +115,25 @@ class Env:
         self.num_envs = cfg.num_envs
         self.action_size = self.controller.action_size
         self.action_terms = self.controller.action_terms
-        self.obs_spec = ObsSpec(task.obs_terms(robot, self.action_size))
+        obs_terms = list(task.obs_terms(robot, self.action_size))
+        dr_fields = dr_field_names(cfg.randomization)
+        if dr_fields:
+            # Generic, framework-level privileged term -- not task-specific,
+            # so it is attached here rather than requiring every task to
+            # remember to expose it itself (DESIGN.md sec 10(a): "DR params
+            # (mass/friction multipliers from ctx.dr.model_fields)" is a
+            # privileged observation; a per-task implementation was the
+            # earlier design and a real reference task forgot it -- see
+            # DECISIONS.md, Phase 5).
+            dr_size = dr_model_fields_size(robot, dr_fields)
+
+            def dr_model_fields_obs(robot: Robot, ctx: StepContext, _names=dr_fields) -> jax.Array:
+                batch = ctx.data.qpos.shape[0]
+                parts = [ctx.dr.model_fields[name].reshape(batch, -1) for name in _names]
+                return jnp.concatenate(parts, axis=-1)
+
+            obs_terms.append(ObsTerm("dr_model_fields", dr_size, dr_model_fields_obs, privileged=True))
+        self.obs_spec = ObsSpec(tuple(obs_terms))
         self.reward_manager = RewardManager(
             task.reward_terms(robot), cfg.reward_weights, self.policy_dt, cfg.reward_scale_by_dt
         )
@@ -117,10 +158,7 @@ class Env:
         k_reset = episode_key(self.cfg.seed, Stream.ENV_RESET, env_idx, episode0)
         k_dr = episode_key(self.cfg.seed, Stream.DOMAIN_RANDOMIZATION, env_idx, episode0)
 
-        dr = DRState(
-            model_fields=sample_model_fields(self.cfg.randomization, self.robot, k_dr),
-            gain_scale=sample_gain_scale(self.cfg.randomization, self.robot, k_dr, batch),
-        )
+        dr = sample_dr_state(self.cfg.randomization, self.robot, k_dr, batch, self.policy_dt)
         model = self.sim.bind(dr.model_fields)
         data = self.sim.make_data(batch)
         data, task_state = self.task.reset(self.robot, data, k_reset)
@@ -182,9 +220,10 @@ class Env:
         action = jnp.clip(action, -1.0, 1.0)
 
         model = self.sim.bind(state.dr.model_fields)
+        data0 = apply_push(self.robot, state.data, state.dr.push, state.step_count)
         latency = push_action(state.latency, state.step_count, action)
         a_eff = read_action(latency, state.step_count)
-        command = self.controller.command_from_action(a_eff, self.robot, model, state.data)
+        command = self.controller.command_from_action(a_eff, self.robot, model, data0)
 
         def ctrl_update(carry, _):
             data, cs, tau_sq_acc = carry
@@ -198,9 +237,14 @@ class Env:
 
         init_tau_acc = jnp.zeros((batch, self.robot.nu), jnp.float32)
         (data, ctrl_state, tau_sq_sum), _ = jax.lax.scan(
-            ctrl_update, (state.data, state.ctrl, init_tau_acc), None, length=self.n_ctrl
+            ctrl_update, (data0, state.ctrl, init_tau_acc), None, length=self.n_ctrl
         )
         tau_sq_mean = tau_sq_sum / self.n_ctrl
+
+        k_push = step_key(self.cfg.seed, Stream.DOMAIN_RANDOMIZATION, env_idx, state.episode, state.step_count)
+        push_next = reschedule_push(
+            effective_push_config(self.cfg.randomization), state.dr.push, k_push, state.step_count, self.policy_dt
+        )
 
         k_task = episode_key(self.cfg.seed, Stream.TASK_GOALS, env_idx, state.episode)
         k_noise = (
@@ -237,10 +281,7 @@ class Env:
         k_reset = episode_key(self.cfg.seed, Stream.ENV_RESET, env_idx, episode_next)
         k_dr = episode_key(self.cfg.seed, Stream.DOMAIN_RANDOMIZATION, env_idx, episode_next)
 
-        dr_new = DRState(
-            model_fields=sample_model_fields(self.cfg.randomization, self.robot, k_dr),
-            gain_scale=sample_gain_scale(self.cfg.randomization, self.robot, k_dr, batch),
-        )
+        dr_new = sample_dr_state(self.cfg.randomization, self.robot, k_dr, batch, self.policy_dt)
         reset_model = self.sim.bind(dr_new.model_fields)
         reset_template = self.sim.make_data(batch)
         reset_data, reset_task = self.task.auto_reset(self.robot, reset_template, k_reset, state.task)
@@ -288,11 +329,12 @@ class Env:
             step_count=jnp.zeros(batch, jnp.int32),
             last_action=reset_last_action,
         )
+        cont_dr = DRState(model_fields=state.dr.model_fields, gain_scale=state.dr.gain_scale, push=push_next)
         cont_state = EnvState(
             data=data,
             ctrl=ctrl_state,
             task=task_state,
-            dr=state.dr,
+            dr=cont_dr,
             latency=latency,
             episode=state.episode,
             step_count=state.step_count + 1,
@@ -311,5 +353,6 @@ class Env:
             "reward_terms": per_term,
             "metrics": task_state.metrics,
             "episode_steps": state.step_count + 1,
+            "contact_capacity": self.sim.contact_capacity_used(data),
         }
         return new_state, obs, total, terminated, truncated, info

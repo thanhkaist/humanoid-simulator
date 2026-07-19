@@ -63,10 +63,10 @@ class MjxSim:
         self.nu: int = mj_model.nu
         self.physics_dt: float = cfg.physics_dt
 
-        self._dr_fields = tuple(sorted(dr_fields))
-        if self._dr_fields:
+        self.dr_fields: tuple[str, ...] = tuple(sorted(dr_fields))
+        if self.dr_fields:
             axes = jax.tree.map(lambda _: None, mjx_model)
-            axes = axes.tree_replace({f: 0 for f in self._dr_fields})
+            axes = axes.tree_replace({f: 0 for f in self.dr_fields})
             self._model_axes = axes
         else:
             self._model_axes = None
@@ -81,9 +81,9 @@ class MjxSim:
         """
         if not dr_values:
             return self.nominal_model
-        if tuple(sorted(dr_values)) != self._dr_fields:
+        if tuple(sorted(dr_values)) != self.dr_fields:
             raise ValueError(
-                f"DR field set {sorted(dr_values)} != configured {self._dr_fields}; "
+                f"DR field set {sorted(dr_values)} != configured {self.dr_fields}; "
                 "changing WHICH fields are randomized is a reconfiguration."
             )
         return self.nominal_model.tree_replace(dict(dr_values))
@@ -99,15 +99,33 @@ class MjxSim:
                 kwargs["njmax"] = self.cfg.njmax
         return kwargs
 
+    def _forward_nominal(self, data: SimData) -> SimData:
+        """forward() against the NOMINAL model specifically, always
+        ``in_axes=(None, 0)`` regardless of ``self._model_axes``. Used by
+        make_data/init_data, which produce a baseline snapshot before any DR
+        binding is decided -- unlike ``forward()``/``step()``, whose caller
+        always supplies the ACTIVE (possibly DR-bound) model explicitly, this
+        internal pass is intentionally against the unbatched nominal model,
+        so it must not be routed through the active-model vmap in_axes spec
+        (doing so crashes as soon as any field is actually randomized: the
+        nominal model's DR leaves have no batch dimension to vmap over)."""
+
+        def _one(m: mjx.Model, d: SimData) -> SimData:
+            return mjx.forward(m, d)
+
+        return jax.vmap(_one, in_axes=(None, 0))(self.nominal_model, data)
+
     def make_data(self, batch_size: int) -> SimData:
-        """Fresh batched data at qpos0, zero velocity, forward() applied."""
+        """Fresh batched data at qpos0, zero velocity, forward() applied
+        against the NOMINAL model (a pre-DR baseline; the caller re-forwards
+        against the active model after binding DR and editing qpos/qvel)."""
         kwargs = self._make_data_kwargs()
 
         def _single(_: jax.Array) -> SimData:
             return mjx.make_data(self.mj_model, **kwargs)
 
         data = jax.vmap(_single)(jnp.arange(batch_size))
-        return self.forward(self.nominal_model, data)
+        return self._forward_nominal(data)
 
     def init_data(
         self,
@@ -129,7 +147,7 @@ class MjxSim:
             data = data.replace(qpos=qpos)
         if qvel is not None:
             data = data.replace(qvel=qvel)
-        return self.forward(self.nominal_model, data)
+        return self._forward_nominal(data)
 
     # ---------------------------------------------------------------- physics
 

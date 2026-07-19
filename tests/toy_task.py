@@ -83,3 +83,68 @@ class ToyTask:
 
     def termination(self, robot: Robot, ctx: StepContext) -> Bool[Array, "B"]:
         return jnp.abs(robot.joint_pos(ctx.data)[:, 0]) > self._term_threshold
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class CounterCommand:
+    counter: Float[Array, "B"]  # monotonic since episode start; mirrors step count
+
+
+class CounterSentinelTask:
+    """Phase-5 sim-to-real hook fixture: a deployable ``counter`` term that
+    mirrors ``TaskState`` (for the latency-shift test -- its value at env.step
+    call ``i`` is exactly ``i``, deterministic and delay-observable) and a
+    privileged ``sentinel`` term emitting a constant that can never
+    legitimately appear in any deployable element (for the leak canary).
+    Never terminates -- truncation only, so a rollout's episode boundaries
+    are fully controlled by ``episode_len_s``."""
+
+    supported_controllers = frozenset({"joint_position"})
+
+    SENTINEL = 1.0e6
+
+    def obs_terms(self, robot: Robot, action_size: int) -> tuple[ObsTerm, ...]:
+        del action_size
+
+        def counter(robot: Robot, ctx: StepContext) -> Float[Array, "B"]:
+            return ctx.task.command.counter[:, None]
+
+        def sentinel(robot: Robot, ctx: StepContext) -> Float[Array, "B"]:
+            batch = ctx.data.qpos.shape[0]
+            return jnp.full((batch, 1), self.SENTINEL, jnp.float32)
+
+        return (
+            ObsTerm("counter", 1, counter),
+            ObsTerm("sentinel", 1, sentinel, privileged=True),
+        )
+
+    def reward_terms(self, robot: Robot) -> tuple[RewardTerm, ...]:
+        def zero(robot: Robot, ctx: StepContext) -> Float[Array, "B"]:
+            return jnp.zeros((ctx.data.qpos.shape[0],), jnp.float32)
+
+        return (RewardTerm("zero", zero),)
+
+    def reset(self, robot: Robot, data: SimData, key: jax.Array) -> tuple[SimData, TaskState]:
+        batch = data.qpos.shape[0]
+        state = TaskState(
+            command=CounterCommand(counter=jnp.zeros((batch,), jnp.float32)),
+            steps_since_resample=jnp.zeros((batch,), jnp.int32),
+            curriculum=jnp.zeros((batch,), jnp.int32),
+            metrics={},
+        )
+        return data, state
+
+    def auto_reset(self, robot, data, key, prev):
+        return default_auto_reset(self, robot, data, key, prev)
+
+    def update(self, robot: Robot, data: SimData, state: TaskState, key: jax.Array) -> TaskState:
+        return TaskState(
+            command=CounterCommand(counter=state.command.counter + 1.0),
+            steps_since_resample=state.steps_since_resample + 1,
+            curriculum=state.curriculum,
+            metrics={},
+        )
+
+    def termination(self, robot: Robot, ctx: StepContext) -> Bool[Array, "B"]:
+        return jnp.zeros((ctx.data.qpos.shape[0],), bool)

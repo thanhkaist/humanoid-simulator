@@ -721,10 +721,12 @@ class RandomizationConfig:
     dof_armature: RangeCfg | None = None
     dof_frictionloss: RangeCfg | None = None
     actuator_gain: RangeCfg | None = None      # PD gain multipliers (controller-side!)
-    qpos0_offset: RangeCfg | None = None
-    latency: LatencyConfig = LatencyConfig()   # §6.3
+    qpos0_offset: RangeCfg | None = None       # ADDITIVE; actuated joints only (never the free-joint block)
     push: PushConfig = PushConfig()            # below
     resample: Literal["per_episode", "cold_reset_only"] = "per_episode"
+    # NOTE: latency is NOT nested here in the actual implementation -- it
+    # stayed a top-level EnvConfig sibling (Phase 4 shipped it there before
+    # RandomizationConfig.push existed; DECISIONS.md, Phase 5).
 
 class DRState:                                 # inside EnvState.dr
     model_fields: dict[str, jax.Array]         # e.g. {"body_mass": (B, nbody), ...}
@@ -734,7 +736,9 @@ class DRState:                                 # inside EnvState.dr
 def sample_model_fields(robot: Robot, key: PRNGKey_batched
                         ) -> dict[str, jax.Array]:
     """Pure; callable inside jit (per-episode resampling in the in-graph
-    reset branch) and at cold reset. Field SET is static from config."""
+    reset branch) and at cold reset. Field SET is static from config.
+    Implemented, Phase 5: multiplicative for every field except
+    qpos0_offset (additive, actuated joints only)."""
 ```
 
 Mechanics (the verified Brax/Playground pattern, adapted to functional core):
@@ -753,11 +757,19 @@ stores effective gains in `CtrlState` — batched, auto-reset-correct.
 **Pushes** (`randomization/pushes.py`): per-episode schedule sampled from the
 DR stream — `PushState(next_push_step (B,), push_vel (B, 3), steps_left (B,))`.
 Default mode `velocity_kick`: at the policy-step boundary,
-`qvel[root_lin] += push_vel` where `step_count == next_push_step`. Optional
-`force_window` mode writes `xfrc_applied` on the root for a sampled duration
-inside the ctrl-update scan. `PushConfig(enable, interval_range_s,
-magnitude_range_mps, bodies)`. The current push is a sanctioned privileged
-obs via `ctx.dr.push`.
+`qvel[root_lin] += push_vel` where `step_count == next_push_step`, then a
+fresh interval + velocity is drawn for the next kick (recurring, not
+one-shot). Optional `force_window` mode writes `xfrc_applied` on the root
+for a sampled duration inside the ctrl-update scan. `PushConfig(enable,
+interval_range_s, magnitude_range_mps, bodies)`. The current push is a
+sanctioned privileged obs via `ctx.dr.push` (wired into the locomotion and
+loco-manipulation reference tasks). **Implemented, Phase 5:** `velocity_kick`
+only (horizontal shove, random heading) -- `force_window` needs `PushState`
+threaded through the inner physics `lax.scan` carry (to decrement
+`steps_left` and write `xfrc_applied` every substep), a materially larger
+change deferred for now; `steps_left` stays reserved-but-unused until it
+lands (DECISIONS.md, Phase 5). `push.enable` requires the robot to have a
+free/root joint -- `Env` raises at construction otherwise.
 
 All DR features (model fields, noise, latency, pushes) are **toggleable
 per-task via config overlays**, defaulting off.

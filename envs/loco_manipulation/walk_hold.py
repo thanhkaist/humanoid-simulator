@@ -121,6 +121,9 @@ class WalkWhileHold:
         def foot_contact(robot: Robot, ctx: StepContext) -> Float[Array, "B 2"]:
             return robot.contact_flags(ctx.data).astype(jnp.float32)
 
+        def push_vel(robot: Robot, ctx: StepContext) -> Float[Array, "B 3"]:
+            return ctx.dr.push.push_vel
+
         return (
             ObsTerm("base_ang_vel", 3, base_ang_vel),
             ObsTerm("gravity_in_base", 3, gravity),
@@ -133,6 +136,7 @@ class WalkWhileHold:
             ObsTerm("hand_ori_error", 3, hand_ori_error),
             ObsTerm("base_lin_vel", 3, base_lin_vel, privileged=True),
             ObsTerm("foot_contact", 2, foot_contact, privileged=True),
+            ObsTerm("push_vel", 3, push_vel, privileged=True),
         )
 
     def reward_terms(self, robot: Robot) -> tuple[RewardTerm, ...]:

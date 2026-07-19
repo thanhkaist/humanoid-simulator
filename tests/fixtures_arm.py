@@ -80,7 +80,9 @@ _XML = f"""
 """
 
 
-def build_arm_robot(tmp_path, physics_dt: float = 0.002, impl: str = "jax"):
+def build_arm_robot(
+    tmp_path, physics_dt: float = 0.002, impl: str = "jax", dr_fields: tuple[str, ...] = ()
+):
     """Write the fixture MJCF and build (robot, sim)."""
     path = tmp_path / "arm_fixture.xml"
     path.write_text(_XML)
@@ -93,6 +95,6 @@ def build_arm_robot(tmp_path, physics_dt: float = 0.002, impl: str = "jax"):
     )
     sim_cfg = SimConfig(physics_dt=physics_dt, impl=impl)
     mj_model, mjx_model = load_model(robot_cfg, sim_cfg)
-    sim = MjxSim(sim_cfg, mj_model, mjx_model)
+    sim = MjxSim(sim_cfg, mj_model, mjx_model, dr_fields=dr_fields)
     robot = Robot.build(robot_cfg, mj_model, sim=sim)
     return robot, sim

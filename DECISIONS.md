@@ -3,6 +3,189 @@
 Research-relevant design choices and their rationale. Newest first within
 each phase. See DESIGN.md for the full architecture.
 
+## Phase 5 (2026-07-20)
+
+**Adversarial review (Workflow tool, 4 lenses — control math/JAX semantics,
+CLAUDE.md non-negotiables, DESIGN.md contract fidelity, and a dedicated
+DR/push-correctness lens — each finding independently verified by 3
+skeptics): 6 of 6 raw findings confirmed real; all 6 fixed.**
+1. `RandomizationConfig.enable=False` (the documented master switch) did
+   not actually gate push randomization: `sample_dr_state` passed only the
+   nested `PushConfig` to `sample_push_schedule`, which checked only its
+   own `.enable` — so `RandomizationConfig(enable=False, push=PushConfig
+   (enable=True))` silently still applied real pushes every episode,
+   contradicting the module's own documented contract. Fixed with
+   `effective_push_config(cfg)`: returns `cfg.push` unchanged if the
+   master switch is on, else a copy with `enable` forced false. Used
+   everywhere push config is read (`sample_dr_state`, `Env.__init__`'s
+   root-joint check, `Env.step`'s reschedule call).
+2. `apply_push` sliced/wrote `data.qvel` at `robot.root_v_adr` with no
+   fixed-base guard, unlike every other root accessor on `Robot`. Since
+   `Env.step` calls `apply_push` unconditionally every step (regardless of
+   whether push is enabled for that task), the fix could not simply
+   raise like `Robot`'s other accessors do — that would break every
+   fixed-base-robot task with push disabled (the default/common case).
+   Fixed: `apply_push` returns `data` unchanged when `robot.root_v_adr < 0`
+   — safe for the common case, and now also safe for a direct caller
+   (e.g. a test) that bypasses `Env.__init__`'s construction-time check.
+3. `scripts/benchmark.py`'s warmup call used a truncated, differently-
+   shaped actions array (`actions[:warmup_steps]`) than the timed call
+   (`actions`) — since `jax.jit` caches compilation by argument shape, the
+   "timed" call was **also** compiling from scratch, contaminating every
+   reported throughput number with compile time the warmup was supposed to
+   exclude. Fixed by warming up with the exact same full-length `actions`
+   array used for the timed call (dropping the now-pointless
+   `warmup_steps` parameter entirely) — the second call is then a pure
+   jit cache hit.
+4. No validation rejected a physically-invalid `RangeCfg` for any of the
+   6 multiplicative model fields or `actuator_gain` — e.g. `RangeCfg
+   (-0.2, 1.2)` for `body_mass` silently produces negative mass ~14% of
+   samples, with no error, anywhere from config construction through a
+   jitted step. Added `RangeCfg.__post_init__` (generic `low <= high`,
+   applies to every use including the additive `qpos0_offset`) and
+   `validate_randomization_config` (multiplicative-field-specific: `low`
+   must be `> 0`), called from `Env.__init__` — fail loudly at
+   construction, never silently downstream, matching every other config
+   validation in this codebase.
+5. Neither locomotion reference task exposed `ctx.dr.model_fields` as a
+   privileged observation, contradicting DESIGN.md sec 10(a)'s explicit
+   spec ("DR params (mass/friction multipliers from `ctx.dr.model_fields`)"
+   is a listed privileged locomotion observation) — the critic never saw
+   the sampled physical-randomization values despite them being computed
+   every step. Rather than patching two tasks (and leaving every *future*
+   task exposed to the same easy-to-forget gap), this is now attached
+   generically by `Env.__init__` itself whenever `dr_field_names(cfg.
+   randomization)` is non-empty: a new `dr_model_fields_size(robot,
+   field_names)` helper computes the flattened width from `robot.mj_model
+   .nbody`/`.ngeom`/`.nv`/`.nq`, and a closure concatenates whichever
+   fields are configured, in the same sorted order `sample_model_fields`
+   uses. This is purely a function of `robot` + config, never task-
+   specific, so no task needs to know about it at all — the "a task forgot
+   to expose this" bug class is now structurally impossible.
+
+**Real bug found: `MjxSim.make_data`/`init_data` always forwarded against
+`self.nominal_model`, even when DR fields were configured — invisible until
+Phase 5 actually enabled non-trivial DR.** Both call `self.forward(self.
+nominal_model, data)` internally to make freshly-created data self-
+consistent; `forward()` routes through `jax.vmap(_one, in_axes=(self.
+_model_axes, 0))`, and once any field is actually randomized `self.
+_model_axes` marks that field's axis as batched (`0`) — but the NOMINAL
+model's leaves are genuinely unbatched, so vmap tried to iterate a
+`(nbody,)`-shaped `body_mass` as if its axis-0 were the batch dimension,
+crashing with a shape mismatch against the real `(B,)` batch size. Every
+Phase 1-4 caller passed `dr_fields=()` (DR was always inert), so `self.
+_model_axes` was always `None` and `in_axes=None` broadcasts happily
+regardless of what model is passed — the bug was real from Phase 1 but
+structurally unreachable until Phase 5 built a caller that actually enables
+DR. Fixed with a dedicated `MjxSim._forward_nominal` that always uses
+`in_axes=(None, 0)` explicitly, independent of `self._model_axes` — correct
+because `make_data`/`init_data` intentionally produce a pre-DR baseline (the
+caller binds DR and re-forwards against the ACTIVE model afterward, exactly
+as `Env.reset`/`Env.step`'s auto-reset already did). No caller signature
+changed; the fix is entirely internal to `sim/mjx_sim.py`.
+
+**Testing lesson (cost real time this phase, worth recording): call
+`jax.jit(env.step)`/`jax.jit(env.reset)` before looping, never `env.step`
+directly in a raw Python loop.** Every existing caller (the Gymnasium
+adapters, `train_collector.py`, now `scripts/benchmark.py`) already does
+this, but a batch of new Phase-5 tests initially didn't, and looping
+`env.step` eagerly 10-60 times triggered repeated, uncached re-tracing of
+the whole step graph — which, combined with this session's heavily
+contended shared host, manifested as intermittent but reproducible XLA/LLVM
+compilation crashes (`Cannot allocate memory`, `Fatal Python error:
+Aborted`) that looked at first like a real hang or a memory-pressure
+problem in the push/DR logic itself. It was neither: wrapping the exact
+same test bodies in `jax.jit(env.step)` made them pass reliably in ~1/20th
+the wall-clock time. Any future test that calls `env.step`/`env.reset` more
+than once in a loop must jit-wrap first.
+
+**Domain-randomization sampling semantics (`randomization/model_dr.py`):
+6 of 7 whitelisted `mjx.Model` fields are MULTIPLICATIVE around nominal;
+`qpos0_offset` is ADDITIVE and touches only the canonical actuated joints.**
+`body_mass`, `body_inertia`, `geom_friction`, `dof_damping`, `dof_armature`,
+`dof_frictionloss` each get an independent per-(env, leaf-element) uniform
+multiplier — matching common practice (e.g. Isaac Gym-style per-link mass/
+friction scaling) and preserving sign/physical-plausibility for free by
+construction (a multiplier can't flip a positive mass negative the way an
+unbounded additive offset could). `qpos0_offset` is additive because it
+represents a joint-zero-calibration error (the standard "actuated-joint
+offset" DR term in the legged-RL literature), NOT a re-spawn-pose
+randomization (that's already the reference tasks' own `joint_init_noise`);
+critically, the offset is applied only via `robot.q_adr` (the canonical
+actuated joints), never to a free-joint's position+quaternion block, since
+naively adding to a quaternion's components would denormalize it and
+silently corrupt every downstream orientation computation.
+
+**Push mechanism ships `velocity_kick` only; the design's optional
+`force_window` mode is explicitly deferred, not silently dropped.**
+`velocity_kick` (an instantaneous `qvel[root_lin] += push_vel` at a
+resampled, recurring per-episode schedule) needed no change to `Env.step`'s
+existing scan structure — applied once before the controller-update scan
+begins, using only `EnvState`-level data. `force_window` (a sustained
+`xfrc_applied` force held for a sampled duration) would need `PushState`
+threaded through the INNER `ctrl_update`/`phys_step` `lax.scan` carries (to
+decrement `steps_left` and write `xfrc_applied` every physics substep) — a
+materially larger structural change to the step graph for a mode the design
+itself marks optional. `PushState.steps_left` is kept in the pytree shape
+(always zero) so adding `force_window` later needs no `EnvState` schema
+change, only new logic consuming the field that's already there.
+
+**`dr_field_names(cfg)` / `MjxSim.dr_fields` construction-time
+cross-check.** `MjxSim.bind()` requires its `dr_values` key set to exactly
+equal the `dr_fields` tuple fixed at `MjxSim.__init__` (changing WHICH
+fields are randomized is a reconfiguration that recompiles the vmap
+in_axes spec — DESIGN.md sec 7). Left alone, a config/sim mismatch would
+only surface as a `ValueError` deep inside the first `bind()` call at
+`env.reset()`/`env.step()`, pointing at the symptom rather than the cause.
+`Env.__init__` now computes `dr_field_names(cfg.randomization)` and
+compares it against `sim.dr_fields` (newly public, was private
+`_dr_fields`) at construction, raising a clear, actionable error
+immediately — the same "fail loudly at construction" pattern used
+throughout Phases 2-4 for config validation.
+
+**`info["contact_capacity"]` is now unconditionally present in
+`Env.step`'s info dict** (`self.sim.contact_capacity_used(data)`), closing
+a Phase-4 gap: DESIGN.md sec 3/7 says MjxSim "surfaces it in info
+unconditionally," but Phase 4's `Env.step` never actually read this
+accessor. Currently always `None` in practice (`impl='jax'`, all `Env`
+supports until the warp auto-reset-merge gap closes — DECISIONS.md,
+Phase 4), but the plumbing is correct now and needs no further change once
+warp support lands.
+
+**Contact-capacity saturation is tested directly against `MjxSim`, not
+through a full `Env` rollout.** DESIGN.md sec 11's Phase-5 test plan wants
+an intentionally undersized `naconmax` scene proving overflow surfaces in
+`info`, but that requires `impl='warp'`, which `Env` currently rejects at
+construction (Phase 4). Testing `sim.contact_capacity_used()` directly
+(a free-falling-sphere scene, `naconmax` smaller than the batch size,
+`@pytest.mark.gpu`, skips cleanly without a GPU) exercises the actual
+mechanism DESIGN.md cares about without waiting on the warp-Env gap; the
+full Env-level integration test is deferred to whichever phase closes that
+gap.
+
+**`scripts/benchmark.py` is scoped to `impl='jax'` only this phase** (the
+only backend `Env` currently supports); warp-backend Env-level throughput
+numbers remain blocked by the same gap. Its `results.jsonl`/`baselines/`
+schema (env-steps/policy-steps per sec, task/control/batch/preset keys) is
+deliberately different from Phase 1's raw-`sim.step` bake-off schema
+(env-steps/sec only, no Env/task concept yet) — both coexist as separate
+lines in the same JSONL files by design (JSONL has no per-file schema
+requirement), and `compare_to_baseline` matching on `task`/`control`/
+`batch` naturally ignores Phase-1-shaped lines that lack those keys.
+Promoting a `results.jsonl` run into `baselines/<device>.jsonl` remains a
+manual, PR-level decision (per DESIGN.md sec 12), not automatic.
+
+**`RandomizationConfig.push` nests under `RandomizationConfig` (matching
+DESIGN.md's sketch exactly); `LatencyConfig` stays a top-level `EnvConfig`
+sibling (NOT nested under `RandomizationConfig`, diverging from DESIGN.md's
+sketch) — a deliberate, Phase-4-inherited choice, not an oversight.**
+Pushes are unambiguously a domain-randomization technique; latency/
+observation-noise are sensor/actuation artifacts orthogonal to physical-
+parameter randomization, and Phase 4 already shipped `obs_noise_enable`/
+`latency` as `EnvConfig` siblings before `RandomizationConfig.push` existed
+— restructuring `latency`'s placement now would be pure churn for zero
+behavioral benefit.
+
 ## Phase 4 (2026-07-19)
 
 **Test-suite performance note (not a Phase-4 bug): `test_g1_site_jacobian_vs_fd`
