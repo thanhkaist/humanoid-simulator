@@ -158,11 +158,18 @@ class ManipulationGrasp:
         def lift_fn(robot: Robot, ctx: StepContext) -> Float[Array, "B"]:
             """Positive; fraction of `lift_height` gained above spawn,
             clipped to [0, 1] and GATED on an active grasp (>= min_grasp_
-            contacts fingertip sensors). Reward-hacking guard: without the
-            gate, a policy could bat/shove the object upward with a
-            forearm or palm (never triggering the fingertip sensors) and
-            still collect this reward -- gating on contact forces an
-            actual grasp, not just displacement."""
+            contacts fingertip sensors). Reward-hacking guard, PARTIAL (see
+            DECISIONS.md grasp section, adversarial review): self-collision
+            pruning already makes a forearm-shove impossible (only palm/
+            wrist and hand-region geoms can touch anything), and
+            scene_hands_grasp.xml excludes contact between each hand's 3
+            sensor-bearing fingertip links so a policy can't curl them
+            against EACH OTHER to fake the gate with nothing in hand. NOT
+            closed: MuJoCo touch sensors are zone-based, not geom-pair
+            specific (DESIGN.md), so a fingertip resting on the TABLE
+            (which sits at the same height as the object) still satisfies
+            this gate without touching the object -- an accepted v1
+            limitation, flagged rather than silently left implicit."""
             z = robot.body_pose(ctx.data, cfg.object_body)[:, 2]
             gained = jnp.clip((z - ctx.task.command.initial_object_z) / cfg.lift_height, 0.0, 1.0)
             n_contacts = jnp.sum(_right_hand_contact_flags(robot, ctx.data, cfg).astype(jnp.int32), axis=-1)
@@ -172,9 +179,11 @@ class ManipulationGrasp:
         def grasp_contact_fn(robot: Robot, ctx: StepContext) -> Float[Array, "B"]:
             """Positive; fraction of the 3 right-hand fingertip sensors
             currently in contact (force norm > threshold). Rewards
-            establishing/maintaining finger-object contact independent of
-            whether a lift has happened yet, so the policy gets signal
-            before it has learned to lift at all."""
+            establishing/maintaining contact independent of whether a lift
+            has happened yet, so the policy gets signal before it has
+            learned to lift at all. Shares `lift_fn`'s partial-gate
+            limitation (table contact, not just object contact, can
+            satisfy this) -- same accepted v1 scope, see DECISIONS.md."""
             return jnp.mean(_right_hand_contact_flags(robot, ctx.data, cfg).astype(jnp.float32), axis=-1)
 
         return (

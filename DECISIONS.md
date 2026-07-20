@@ -18,17 +18,20 @@ clipped back inside their own declared range (upstream Menagerie authoring
 overshoot, ~0.003 rad).
 
 **Self-collision pruning is required for `impl='jax'` to be tractable at
-all.** With full self-collision active across this model's ~86 mesh geoms,
-`mjx.forward`'s first JIT compile took over two hours (killed twice, never
-observed to finish). Root-caused via instrumented probes to whole-body
-self-collision pair count, not contact dynamics. Fixed by disabling
-`contype`/`conaffinity` for every collision-class geom NOT on a foot/ankle
-body (ground contact, needed for standing/locomotion) or a hand/wrist body
-(grasp contact) — 28 geoms stay active, ~58 pruned. The same build+forward
-now completes in ~15 minutes end-to-end (still slow relative to the
-no-hands G1, but tractable for iteration). None of the pruned pairs (e.g.
-elbow-vs-torso) are reward/termination-relevant for any task this asset
-serves.
+all.** With full self-collision active, `mjx.forward`'s first JIT compile
+took over two hours (killed twice, never observed to finish). Root-caused
+via instrumented probes to whole-body self-collision pair count, not
+contact dynamics. Fixed by disabling `contype`/`conaffinity` for every
+collision-class geom NOT on a foot/ankle body (ground contact, needed for
+standing/locomotion) or a hand/wrist body (grasp contact) — of the
+model's 51 collision-class geoms, 28 stay active, 23 pruned (adversarial
+review caught an earlier draft of this entry conflating the pruned count
+with a mixed visual+collision mesh-geom total, ~86, giving a wrong "~58
+pruned"; the script's own printed `n_disabled` is authoritative). The same
+build+forward now completes in ~15 minutes end-to-end (still slow relative
+to the no-hands G1, but tractable for iteration). None of the pruned pairs
+(e.g. elbow-vs-torso) are reward/termination-relevant for any task this
+asset serves.
 
 **Real bug found and fixed in `Robot.build` (`robots/robot.py`) — a core
 abstraction shared by every task, not grasp-specific.** Building the grasp
@@ -93,9 +96,7 @@ only on a genuine drop, never on normal lift/settle motion).
 **Reward-hacking guards (CLAUDE.md: "if a term is trivially exploitable,
 say so"), caught by dedicated tests before adversarial review even ran:**
 1. `+lift` is GATED on `>= min_grasp_contacts` (2 of 3) fingertip sensors
-   active. Without this, a policy could bat/shove the object upward with a
-   forearm or palm — never triggering fingertip sensors — and still collect
-   the full reward. `test_lift_reward_gated_off_without_contact` /
+   active. `test_lift_reward_gated_off_without_contact` /
    `..._with_insufficient_contact` (1 of 3 sensors, still gated off) assert
    this directly.
 2. `+lift`'s fraction is clipped to `[0, 1]` — flinging the object far
@@ -107,6 +108,73 @@ say so"), caught by dedicated tests before adversarial review even ran:**
    would cover both hands via `RobotConfig.contact_sensors`) — a v1
    single-hand task must not reward an incidental LEFT-hand touch.
    `test_grasp_contact_reward_ignores_left_hand` asserts this.
+
+**Adversarial review (Workflow tool, 4 lenses — control math/JAX semantics,
+CLAUDE.md non-negotiables, DESIGN.md contract fidelity, and a dedicated
+reward-hacking lens — each finding independently verified by 3 skeptics):
+9 raw findings, 7 confirmed, 2 rejected; all 7 fixed or documented.**
+1. **High.** `g1_hands_control_config`'s `kd` tuple (`configs/g1_hands.py`)
+   was a flat `(2.0,)*29 + (0.2,)*14` split, silently misaligned against
+   `G1_HANDS_JOINT_NAMES`'s actual per-arm interleaving (each arm's 7 hand
+   joints sit immediately after that arm's own 7 joints, not after all 4
+   limbs' worth of body joints). This gave 14 of 43 joints the wrong
+   damping — notably a 10x-underdamped right arm (the joints the grasp task
+   actually drives) and a 10x-overdamped left hand — silently, since both
+   tuples are length 43 (no shape error) and no existing test asserts
+   per-joint gain values. `kp` two lines above was already built with the
+   correct per-segment interleaving; `kd` now mirrors it exactly
+   (`kd_leg`/`kd_arm`/`kd_hand` segments, same concatenation order as `kp`).
+2. **High** (the review's most important finding). The `>= min_grasp_
+   contacts` fingertip-touch gate cannot distinguish "touching the grasp
+   object" from "touching anything else in the sensor's zone" — MuJoCo
+   `<touch>` sensors are zone-based, not geom-pair specific (matches
+   DESIGN.md's own contract: task-facing contact data comes only from
+   touch/force sensors, never raw contact-pair introspection, so a
+   geom-identity-aware fix would be an explicit architectural deviation,
+   not attempted here). Two concrete exploits were verified reachable: (a)
+   curling a hand's 3 sensor-bearing fingertip links against EACH OTHER —
+   they're separate kinematic chains, not parent-child, so MuJoCo doesn't
+   auto-exclude their mutual contact — satisfies the gate with nothing in
+   hand; (b) resting a fingertip on the TABLE, which sits at the same
+   height as the object, also satisfies it. (a) is now closed structurally:
+   `scene_hands_grasp.xml` adds `<contact><exclude>` for each hand's 3
+   fingertip-link pairs (6 total), making that self-contact physically
+   impossible to generate, not just discouraged. (b) is NOT closed — object
+   and table are geometrically coincident, so a proximity-based Task-layer
+   patch would also be defeated by a policy positioned near the object
+   without touching it; a real fix needs either a dedicated per-object
+   contact-force sensor and/or a DESIGN.md-level decision to permit
+   geom-pair introspection, both out of scope for this pass. Documented
+   as an accepted, flagged v1 limitation in `lift_fn`/`grasp_contact_fn`'s
+   docstrings rather than silently left implicit.
+3. **Low**, documentation accuracy (already applied above): the
+   self-collision-pruning paragraph's "~58 pruned" was a cross-population
+   subtraction error (visual+collision mesh-geom total minus collision-only
+   kept count); corrected to the script's own reported 23.
+4. **Low**, documentation accuracy: `lift_fn`'s original docstring cited a
+   "forearm" shove exploit that the asset's OWN self-collision pruning
+   already makes physically impossible (every geom between shoulder and
+   wrist has `contype=conaffinity=0`; only palm/wrist and hand-region
+   geoms can contact anything) — corrected to palm/wrist only (see finding
+   2's docstring update above).
+5. **Low**, documentation accuracy: this section's original framing
+   ("caught by dedicated tests ... before adversarial review even ran")
+   overstated how adversarially verified the contact gate was — every
+   supporting test synthesizes sensor readings via a test-only `_set_sensor`
+   helper that writes directly into `data.sensordata`, never exercising
+   real MuJoCo contact resolution, so the suite could prove the gating
+   ARITHMETIC correct but never that a sensor reading implies genuine
+   object contact (exactly finding 2's gap). Rephrased above to make that
+   scope explicit.
+
+Two findings were reviewed and rejected (not fixed): a missing inline
+orientation-convention reminder in `object_in_torso` (the pattern is
+already established/consistent with `reach.py`'s equivalent term), and a
+claim that `+grasp_contact`'s ungated per-step reward creates "no pressure
+to progress to lifting" under the reference equal-weight test scheme (a
+training-dynamics judgment call, not a code defect — real weight tuning is
+explicitly out of scope for this reference-task scaffolding, same as
+`g1_hands_control_config`'s already-flagged unvalidated finger gains).
 
 **Real bug found while writing the first version of these tests (in the
 tests, not `grasp.py` itself): a stale-forward-kinematics trap.** Directly

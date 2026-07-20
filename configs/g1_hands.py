@@ -153,7 +153,19 @@ def g1_hands_control_config(
         + kp_arm + kp_hand  # left arm + hand
         + kp_arm + kp_hand  # right arm + hand
     )
-    kd = (2.0,) * 29 + (0.2,) * 14  # body joints: 2.0 (Menagerie); fingers: 0.2
+    # kd MUST follow the same per-segment interleaving as kp above (each
+    # arm's hand joints sit immediately after that arm's own joints in
+    # G1_HANDS_JOINT_NAMES -- a flat body/finger split misaligns 14 of 43
+    # joints; caught by adversarial review, see DECISIONS.md).
+    kd_leg = (2.0,) * 6
+    kd_arm = (2.0,) * 7
+    kd_hand = (0.2,) * 7
+    kd = (
+        kd_leg + kd_leg  # legs
+        + (2.0, 2.0, 2.0)  # waist
+        + kd_arm + kd_hand  # left arm + hand
+        + kd_arm + kd_hand  # right arm + hand
+    )
 
     return ControlConfig(
         type=type,

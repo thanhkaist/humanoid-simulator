@@ -36,4 +36,26 @@
             mass="0.15" friction="1.2 0.02 0.0002" condim="4" contype="1" conaffinity="1" />
     </body>
   </worldbody>
+
+  <!-- Excludes contact between each hand's 3 fingertip-touch-sensor-bearing
+       links (adversarial review, DECISIONS.md grasp section): without this,
+       a policy could curl those fingertips against EACH OTHER (they're
+       separate kinematic chains, not parent-child, so MuJoCo doesn't
+       auto-exclude them) to trivially satisfy the >=2-of-3 contact gate
+       with nothing in hand -- the cheapest version of the "gate doesn't
+       prove object contact" gap. Fingertip-vs-OBJECT and fingertip-vs-other
+       finger-segment (thumb_0/1, etc.) contact is untouched. This does NOT
+       close the harder table-contact ambiguity (see grasp.py's lift_fn
+       docstring) -- MuJoCo touch sensors are zone-based, not geom-pair
+       specific (DESIGN.md sec on contacts), and the object rests directly
+       on the table at the same height, so that gap is an accepted, flagged
+       v1 limitation, not something this exclude list can fix. -->
+  <contact>
+    <exclude body1="right_hand_thumb_2_link" body2="right_hand_middle_1_link" />
+    <exclude body1="right_hand_thumb_2_link" body2="right_hand_index_1_link" />
+    <exclude body1="right_hand_middle_1_link" body2="right_hand_index_1_link" />
+    <exclude body1="left_hand_thumb_2_link" body2="left_hand_middle_1_link" />
+    <exclude body1="left_hand_thumb_2_link" body2="left_hand_index_1_link" />
+    <exclude body1="left_hand_middle_1_link" body2="left_hand_index_1_link" />
+  </contact>
 </mujoco>
