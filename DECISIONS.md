@@ -78,9 +78,79 @@ support/contact purposes, no need for a multi-part table model. Object: a
 budget; `condim=4` (+torsional friction) so a pinch grasp resists spinning
 in-hand, standard practice for small manipulated objects.
 
-Still pending: `envs/manipulation/grasp.py` task (reward terms, DR/command
-sampling, termination on object-below-table), tests, adversarial review,
-commit + push for the whole grasp effort.
+**`envs/manipulation/grasp.py`: right-hand picks up the box.** Single-hand
+(right) v1, same floating-base deviation `reach.py` already flags (avoids a
+third G1 scene/Robot variant). Command holds only `initial_object_z` (the
+`+lift` reward's baseline) — no per-step resampling, unlike `reach.py`'s
+goal; grasp doesn't need a moving target. Rewards: `+lift` (fraction of
+`lift_height` gained above spawn, clipped to `[0, 1]`), `+grasp_contact`
+(fraction of 3 right-hand fingertip sensors currently in contact),
+`-action_rate`, `-joint_vel` (reused from `rewards/regularizers.py`).
+Termination: robot fall (reused from `reach.py`/locomotion) OR object z
+below `min_object_height=0.3` (well under the table's z=0.5 surface — fires
+only on a genuine drop, never on normal lift/settle motion).
+
+**Reward-hacking guards (CLAUDE.md: "if a term is trivially exploitable,
+say so"), caught by dedicated tests before adversarial review even ran:**
+1. `+lift` is GATED on `>= min_grasp_contacts` (2 of 3) fingertip sensors
+   active. Without this, a policy could bat/shove the object upward with a
+   forearm or palm — never triggering fingertip sensors — and still collect
+   the full reward. `test_lift_reward_gated_off_without_contact` /
+   `..._with_insufficient_contact` (1 of 3 sensors, still gated off) assert
+   this directly.
+2. `+lift`'s fraction is clipped to `[0, 1]` — flinging the object far
+   above `lift_height` must not earn unbounded reward.
+   `test_lift_reward_clipped_above_lift_height` asserts a 10x-lift_height
+   state still returns exactly 1.0.
+3. Grasp reward/gate logic reads ONLY the 3 right-hand sensors
+   (`GraspConfig.contact_sensors`), never `robot.contact_flags` (which
+   would cover both hands via `RobotConfig.contact_sensors`) — a v1
+   single-hand task must not reward an incidental LEFT-hand touch.
+   `test_grasp_contact_reward_ignores_left_hand` asserts this.
+
+**Real bug found while writing the first version of these tests (in the
+tests, not `grasp.py` itself): a stale-forward-kinematics trap.** Directly
+editing `data.qpos` to simulate "the object is higher" and then reading
+`robot.body_pose(data, "grasp_object")` (which reads `xpos`/`xquat`, i.e.
+forward-kinematics output, not a raw qpos slice) silently returns the OLD
+position — exactly the pitfall `Robot.nominal_site_pos`'s docstring already
+warns about ("Task.reset only edits qpos/qvel; the ENV calls sim.forward
+afterwards"). This produced 3 outright test failures AND 2 false-positive
+passes (tests that "passed" only because the stale value happened to
+coincide with the expected no-op case, not because the gating logic was
+exercised). Fixed by injecting `xpos` directly via a test-only
+`_set_object_z` helper instead of round-tripping through qpos — correct
+because it tests the reward/termination functions' own logic in isolation,
+which is all these tests need (kinematics correctness is proven separately
+by `env.reset` actually succeeding).
+
+**`test_smoke.py::test_smoke_grasp` is skipped by default (`RUN_GRASP_SMOKE=1`
+opts in) — a testing-infrastructure decision, not a grasp.py bug.** `env.step`'s
+first JIT compile for the grasp scene (43-DoF hands + table + box) is
+expensive under `impl='jax'` (the same contact-resolution cost documented
+above for `env.reset`), and on this shared dev host it has intermittently
+failed with `LLVM compilation error: Cannot allocate memory` / `Unable to
+allocate section memory!` — sometimes as a catchable exception, once as a
+full `Fatal Python error: Aborted` that killed the entire pytest process
+mid-suite. Root-caused to system-wide virtual-memory overcommit from other
+tenants' concurrent jobs on this host: `/proc/meminfo` showed
+`Committed_AS` at ~248GB against a `CommitLimit` of ~127GB (`vm.overcommit_
+memory=0`, heuristic mode) — i.e. the whole machine, not just this process,
+was already ~2x over its nominal commit limit, so any process's large new
+mmap request (LLVM's JIT code-section allocation) could get refused
+regardless of `free -h` showing headroom. `env.reset` succeeded reliably
+across every attempt (confirming the DR/reset logic is correct); only
+`env.step`'s larger fused compile tripped this. Since a full process abort
+corrupts an entire pytest run's results (not just one test), the smoke
+test is opt-in rather than run unconditionally; `tests/test_grasp_task.py`
+covers the same reward/termination/reset logic eagerly (no full-step
+compile needed) and runs unconditionally as the routine regression check.
+Retry this smoke test on a quieter host/CI runner before relying on it.
+
+Grasp reference task complete: scene, robot config, task, tests (14 new:
+4 in `test_robot_build.py`, 10 in `test_grasp_task.py`), full suite green
+(112 passed, 1 skipped by design, 2 deselected pre-existing jacobian
+tests). Adversarial review pending before commit+push.
 
 ## Phase 5 (2026-07-20)
 
