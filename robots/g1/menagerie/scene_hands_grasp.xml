@@ -1,0 +1,39 @@
+<mujoco model="g1_hands_grasp_scene">
+  <!-- Project-owned scene (DESIGN.md sec 10b): the torque-actuator G1-with-hands
+       robot (via scene_with_hands_torque.xml, for its floor/visual/asset block)
+       plus a static table and a free-jointed graspable box, for the grasp
+       reference task (envs/manipulation/grasp.py). Kept in this directory
+       (not robots/g1/ as DESIGN.md's original sketch suggested): MuJoCo
+       resolves an included file's own <compiler meshdir> relative to the
+       OUTERMOST file's directory once includes cross a directory boundary,
+       which broke mesh loading for a two-level nested include; same-directory
+       nesting (as used throughout menagerie/ already) has no such issue. -->
+  <include file="scene_with_hands_torque.xml" />
+
+  <asset>
+    <material name="table_mat" rgba="0.55 0.4 0.25 1" />
+    <material name="grasp_object_mat" rgba="0.9 0.2 0.2 1" />
+  </asset>
+
+  <worldbody>
+    <!-- Table top surface at z=0.5 (below G1's ~0.79m standing pelvis height,
+         within right-arm reach when the shoulder/elbow extend forward+down).
+         Solid box, no legs: same reach-relevant contact behavior, one geom. -->
+    <body name="table" pos="0.35 -0.2 0.25">
+      <geom name="table_top" type="box" size="0.25 0.25 0.25" material="table_mat"
+            friction="0.8 0.02 0.0002" contype="1" conaffinity="1" />
+    </body>
+
+    <!-- Graspable object: 6cm box, 150g -- within the hand's ~1.4-2.45 N*m
+         finger torque budget (see g1_with_hands_torque.xml actuatorfrcrange).
+         condim=4 (+torsional friction) so a pinch grasp resists spinning in
+         hand, matching common practice for small manipulated objects. Initial
+         pose here becomes qpos0 for its freejoint (no keyframe touched -- see
+         DECISIONS.md grasp section). -->
+    <body name="grasp_object" pos="0.35 -0.2 0.53">
+      <freejoint name="grasp_object_joint" />
+      <geom name="grasp_object_geom" type="box" size="0.03 0.03 0.03" material="grasp_object_mat"
+            mass="0.15" friction="1.2 0.02 0.0002" condim="4" contype="1" conaffinity="1" />
+    </body>
+  </worldbody>
+</mujoco>

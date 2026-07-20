@@ -105,7 +105,7 @@ def test_duplicate_joint_name_is_error() -> None:
 
 def test_uncovered_model_joint_is_error() -> None:
     m = _model(_pendulum_xml(CANONICAL, CANONICAL))
-    with pytest.raises(RobotBuildError, match="neither root nor canonical"):
+    with pytest.raises(RobotBuildError, match="neither root, canonical, nor declared"):
         Robot.build(_cfg(joint_names=("j_a", "j_b")), m)
 
 
@@ -129,3 +129,65 @@ def test_missing_torque_limit_is_error_and_override_fixes_it() -> None:
         _cfg(torque_limits={n: 7.0 for n in CANONICAL}), _model(xml)
     )
     assert np.allclose(np.asarray(robot.torque_limit), 7.0)
+
+
+def _xml_with_extra_free_object(keyframe_qpos: str = "0.1 0.2 0.3") -> str:
+    """The 3-hinge pendulum plus a free-jointed "scene object" body (e.g. a
+    graspable box) at world pos (2, 3, 4), and a keyframe that only covers
+    the 3 canonical joints -- MuJoCo auto-pads the remaining 7 (the object's
+    free joint) with zeros/identity-quat, exactly the real grasp-scene bug
+    this exercises (see Robot.build's default_pose handling)."""
+    return (
+        '<mujoco><compiler angle="radian"/>'
+        '<option timestep="0.002" gravity="0 0 -9.81"/>'
+        "<worldbody>"
+        '<body name="b_j_a" pos="0 0 1"><joint name="j_a" type="hinge" axis="0 1 0" range="-1.5 1.5"/>'
+        '<geom type="capsule" size="0.02" fromto="0 0 0 0 0 -0.3" mass="1"/></body>'
+        '<body name="b_j_b" pos="1 0 1"><joint name="j_b" type="hinge" axis="0 1 0" range="-1.5 1.5"/>'
+        '<geom type="capsule" size="0.02" fromto="0 0 0 0 0 -0.3" mass="1"/></body>'
+        '<body name="b_j_c" pos="2 0 1"><joint name="j_c" type="hinge" axis="0 1 0" range="-1.5 1.5"/>'
+        '<geom type="capsule" size="0.02" fromto="0 0 0 0 0 -0.3" mass="1"/></body>'
+        '<body name="obj" pos="2 3 4"><freejoint name="obj_joint"/>'
+        '<geom type="box" size="0.03 0.03 0.03" mass="0.1"/></body>'
+        "</worldbody>"
+        "<actuator>"
+        '<motor name="m_j_a" joint="j_a" gear="1" forcerange="-10 10"/>'
+        '<motor name="m_j_b" joint="j_b" gear="1" forcerange="-10 10"/>'
+        '<motor name="m_j_c" joint="j_c" gear="1" forcerange="-10 10"/>'
+        "</actuator>"
+        f'<keyframe><key name="test_key" qpos="{keyframe_qpos}"/></keyframe>'
+        "</mujoco>"
+    )
+
+
+def test_extra_joint_names_missing_declaration_is_error() -> None:
+    m = _model(_xml_with_extra_free_object())
+    with pytest.raises(RobotBuildError, match="neither root, canonical, nor declared"):
+        Robot.build(_cfg(), m)
+
+
+def test_extra_joint_names_allows_scene_object() -> None:
+    m = _model(_xml_with_extra_free_object())
+    robot = Robot.build(_cfg(extra_joint_names=("obj_joint",)), m)
+    assert robot.nq == 10  # 3 canonical + 7 (free-joint pos+quat)
+    assert robot.nv == 9  # 3 canonical + 6 (free-joint lin+ang)
+
+
+def test_extra_joint_names_overlapping_canonical_is_error() -> None:
+    m = _model(_xml_with_extra_free_object())
+    with pytest.raises(RobotBuildError, match="overlaps canonical/root"):
+        Robot.build(_cfg(extra_joint_names=("j_a",)), m)
+
+
+def test_default_pose_keyframe_preserves_extra_joint_qpos0() -> None:
+    """The real bug: a keyframe authored before a scene object existed gets
+    compile-time zero/identity-padded for the object's DOFs; Robot.build
+    must not let that padding overwrite the object's actual MJCF pose."""
+    m = _model(_xml_with_extra_free_object(keyframe_qpos="0.1 0.2 0.3"))
+    robot = Robot.build(
+        _cfg(extra_joint_names=("obj_joint",), default_pose="test_key"), m
+    )
+    dq = np.asarray(robot.default_qpos)
+    assert np.allclose(dq[:3], [0.1, 0.2, 0.3])
+    assert np.allclose(dq[3:6], [2.0, 3.0, 4.0]), "object pos must stay at its qpos0, not be zeroed"
+    assert np.allclose(dq[6:10], [1.0, 0.0, 0.0, 0.0]), "object quat must stay identity, not the keyframe pad"

@@ -21,8 +21,18 @@ class RobotConfig:
         joint_names: Canonical order over actuated 1-DoF (hinge/slide)
             joints. The free-joint root is NOT in this list.
         root_joint: Name of the free joint; ``""`` for a fixed base.
+        extra_joint_names: Joints in the scene MJCF that belong to a
+            non-robot object (e.g. a graspable box's free joint), not the
+            robot itself. Excluded from canonical ordering, actuator
+            mapping, and default_pose -- declared here purely so
+            ``Robot.build``'s "every model joint is accounted for" check
+            doesn't reject them as an omitted robot joint. A ``Task`` reads/
+            writes these directly via ``mj_model`` joint addresses.
         default_pose: MJCF keyframe name, or a per-joint-name mapping of
-            positions (radians / meters).
+            positions (radians / meters). A keyframe only overwrites the
+            robot's own qpos entries (canonical joints + root, if any);
+            any ``extra_joint_names`` keep their MJCF body-default (qpos0)
+            pose, never the keyframe's value for that slot.
         torque_limits: Per-joint-name override, required for any actuator
             whose MJCF lacks ``forcerange`` (build refuses to guess).
         velocity_limits: Per-joint-name velocity limits (rad/s); joints not
@@ -38,6 +48,7 @@ class RobotConfig:
     mjcf_path: str
     joint_names: tuple[str, ...]
     root_joint: str = ""
+    extra_joint_names: tuple[str, ...] = ()
     default_pose: str | dict[str, float] = field(default_factory=dict)
     torque_limits: dict[str, float] | None = None
     velocity_limits: dict[str, float] | None = None

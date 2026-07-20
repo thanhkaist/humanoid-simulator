@@ -98,6 +98,34 @@ def g1_hands_robot_config() -> RobotConfig:
     )
 
 
+def g1_hands_grasp_robot_config() -> RobotConfig:
+    """Same robot as ``g1_hands_robot_config`` but on the grasp scene (table
+    + graspable box, DESIGN.md sec 10b) instead of the bare reach scene.
+    ``extra_joint_names`` declares the box's free joint as a known non-robot
+    scene joint (see robots.robot.Robot.build) -- its initial pose comes
+    from the box body's own MJCF pos/quat (scene_hands_grasp.xml), not from
+    the "stand" keyframe, which predates the box and would otherwise get
+    zero-padded onto it."""
+    return RobotConfig(
+        name="g1_hands_grasp",
+        mjcf_path=str(_REPO / "robots" / "g1" / "menagerie" / "scene_hands_grasp.xml"),
+        joint_names=G1_HANDS_JOINT_NAMES,
+        root_joint="floating_base_joint",
+        extra_joint_names=("grasp_object_joint",),
+        default_pose="stand",
+        ee_sites=("left_palm", "right_palm"),
+        contact_sensors=(
+            "left_hand_thumb_2_link_touch_sensor",
+            "left_hand_middle_1_link_touch_sensor",
+            "left_hand_index_1_link_touch_sensor",
+            "right_hand_thumb_2_link_touch_sensor",
+            "right_hand_middle_1_link_touch_sensor",
+            "right_hand_index_1_link_touch_sensor",
+        ),
+        contact_force_threshold=0.5,
+    )
+
+
 def g1_hands_control_config(
     type: str = "joint_position", ctrl_decimation: int = 1
 ) -> "ControlConfig":

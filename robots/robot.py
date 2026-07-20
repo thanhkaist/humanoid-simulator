@@ -34,6 +34,18 @@ if TYPE_CHECKING:  # avoid import cycle at runtime; sim is passed in
     from sim.mjx_sim import MjxSim
 
 _ALLOWED_TYPES = (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE)
+_JOINT_QPOS_SIZE = {
+    mujoco.mjtJoint.mjJNT_FREE: 7,
+    mujoco.mjtJoint.mjJNT_BALL: 4,
+    mujoco.mjtJoint.mjJNT_SLIDE: 1,
+    mujoco.mjtJoint.mjJNT_HINGE: 1,
+}
+_JOINT_DOF_SIZE = {
+    mujoco.mjtJoint.mjJNT_FREE: 6,
+    mujoco.mjtJoint.mjJNT_BALL: 3,
+    mujoco.mjtJoint.mjJNT_SLIDE: 1,
+    mujoco.mjtJoint.mjJNT_HINGE: 1,
+}
 
 
 class RobotBuildError(ValueError):
@@ -98,7 +110,11 @@ class Robot:
         all_joints = _names(m, mujoco.mjtObj.mjOBJ_JOINT, m.njnt)
 
         # 1. Existence (collect ALL missing names, with near-miss hints).
-        wanted = list(cfg.joint_names) + ([cfg.root_joint] if cfg.root_joint else [])
+        wanted = (
+            list(cfg.joint_names)
+            + ([cfg.root_joint] if cfg.root_joint else [])
+            + list(cfg.extra_joint_names)
+        )
         for name in wanted:
             if mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, name) < 0:
                 hint = difflib.get_close_matches(name, all_joints, n=1)
@@ -115,6 +131,11 @@ class Robot:
                 {n for n in cfg.joint_names if cfg.joint_names.count(n) > 1}
             )
             raise RobotBuildError(f"duplicate canonical joint names: {dupes}")
+        overlap = (set(cfg.joint_names) | {cfg.root_joint}) & set(cfg.extra_joint_names)
+        if overlap:
+            raise RobotBuildError(
+                f"extra_joint_names overlaps canonical/root joints: {sorted(overlap)}"
+            )
 
         jids = np.array(
             [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n) for n in cfg.joint_names]
@@ -123,6 +144,10 @@ class Robot:
             mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, cfg.root_joint)
             if cfg.root_joint
             else -1
+        )
+        extra_ids = np.array(
+            [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n) for n in cfg.extra_joint_names],
+            dtype=np.int64,
         )
 
         # 3. Joint types.
@@ -135,20 +160,29 @@ class Robot:
         if root_id >= 0 and m.jnt_type[root_id] != mujoco.mjtJoint.mjJNT_FREE:
             errors.append(f"root joint '{cfg.root_joint}' is not a free joint")
 
-        # 4. Coverage: every model joint is the root or canonical.
-        covered = set(jids.tolist()) | ({root_id} if root_id >= 0 else set())
+        # 4. Coverage: every model joint is the root, canonical, or a
+        # declared extra (non-robot) joint.
+        covered = (
+            set(jids.tolist())
+            | ({root_id} if root_id >= 0 else set())
+            | set(extra_ids.tolist())
+        )
         for j in range(m.njnt):
             if j not in covered:
                 errors.append(
-                    f"model joint '{all_joints[j]}' is neither root nor canonical "
-                    "— every joint must be accounted for"
+                    f"model joint '{all_joints[j]}' is neither root, canonical, nor "
+                    "declared in extra_joint_names — every joint must be accounted for"
                 )
         nj = len(cfg.joint_names)
         has_root = root_id >= 0
-        if m.nq != 7 * has_root + nj or m.nv != 6 * has_root + nj:
+        extra_nq = sum(_JOINT_QPOS_SIZE[mujoco.mjtJoint(m.jnt_type[j])] for j in extra_ids)
+        extra_nv = sum(_JOINT_DOF_SIZE[mujoco.mjtJoint(m.jnt_type[j])] for j in extra_ids)
+        expected_nq = 7 * has_root + nj + extra_nq
+        expected_nv = 6 * has_root + nj + extra_nv
+        if m.nq != expected_nq or m.nv != expected_nv:
             errors.append(
                 f"dof arithmetic mismatch: nq={m.nq}, nv={m.nv} vs "
-                f"expected nq={7 * has_root + nj}, nv={6 * has_root + nj}"
+                f"expected nq={expected_nq}, nv={expected_nv}"
             )
         if errors:
             raise RobotBuildError("; ".join(errors))
@@ -226,12 +260,23 @@ class Robot:
         default_qpos = np.array(m.qpos0, dtype=np.float64).copy()
         if isinstance(cfg.default_pose, str):
             try:
-                default_qpos = np.array(m.keyframe(cfg.default_pose).qpos).copy()
+                key_qpos = np.array(m.keyframe(cfg.default_pose).qpos)
             except KeyError as exc:
                 raise RobotBuildError(
                     f"keyframe '{cfg.default_pose}' not found; model has "
                     f"{_names(m, mujoco.mjtObj.mjOBJ_KEY, m.nkey)}"
                 ) from exc
+            # Only overwrite the ROBOT's own qpos slots (canonical joints +
+            # free-base root, if any) from the keyframe. A keyframe authored
+            # for a smaller (robot-only) model gets compile-time zero-padded
+            # for any DOFs added later by scene objects (extra_joint_names)
+            # -- wholesale-replacing default_qpos with it would teleport
+            # those objects to the origin every reset instead of leaving
+            # them at their MJCF-authored qpos0 pose.
+            default_qpos[q_adr] = key_qpos[q_adr]
+            if root_id >= 0:
+                root_q_adr = int(m.jnt_qposadr[root_id])
+                default_qpos[root_q_adr:root_q_adr + 7] = key_qpos[root_q_adr:root_q_adr + 7]
         elif cfg.default_pose:
             missing = set(cfg.joint_names) - set(cfg.default_pose)
             if missing:

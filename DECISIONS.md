@@ -3,6 +3,85 @@
 Research-relevant design choices and their rationale. Newest first within
 each phase. See DESIGN.md for the full architecture.
 
+## Grasp follow-on (2026-07-20, in progress)
+
+Not a numbered phase (user: "proceed with phase 5, add grasp after complete
+phase 5") — the reference task DESIGN.md sec 10b defers from `reach.py`
+("table + box grasp variant... follows immediately after reach").
+
+**G1-with-hands torque variant** (`robots/g1/make_hands_torque_variant.py`,
+`configs/g1_hands.py`): position servos -> pure torque motors (D4 pattern),
+palm sites + fingertip touch sensors (thumb_2/middle_1/index_1, both hands),
+4 shoulder self-collision cylinders -> capsules (`impl='jax'` has no
+CYLINDER-MESH collision support), and the "stand" keyframe's thumb joints
+clipped back inside their own declared range (upstream Menagerie authoring
+overshoot, ~0.003 rad).
+
+**Self-collision pruning is required for `impl='jax'` to be tractable at
+all.** With full self-collision active across this model's ~86 mesh geoms,
+`mjx.forward`'s first JIT compile took over two hours (killed twice, never
+observed to finish). Root-caused via instrumented probes to whole-body
+self-collision pair count, not contact dynamics. Fixed by disabling
+`contype`/`conaffinity` for every collision-class geom NOT on a foot/ankle
+body (ground contact, needed for standing/locomotion) or a hand/wrist body
+(grasp contact) — 28 geoms stay active, ~58 pruned. The same build+forward
+now completes in ~15 minutes end-to-end (still slow relative to the
+no-hands G1, but tractable for iteration). None of the pruned pairs (e.g.
+elbow-vs-torso) are reward/termination-relevant for any task this asset
+serves.
+
+**Real bug found and fixed in `Robot.build` (`robots/robot.py`) — a core
+abstraction shared by every task, not grasp-specific.** Building the grasp
+scene (`robots/g1/menagerie/scene_hands_grasp.xml`: table + free-jointed
+box) surfaced two problems `reach.py`'s contact-free v1 never exercised:
+
+1. The joint-coverage check ("every model joint is the root or canonical")
+   hard-rejected the box's free joint as an unaccounted-for model joint —
+   `Robot`/`RobotConfig` had no concept of a non-robot scene object at all.
+   Fixed by adding `RobotConfig.extra_joint_names`: joints explicitly
+   declared as belonging to a scene object, excluded from canonical
+   ordering/actuator mapping/default_pose but counted in the coverage and
+   `nq`/`nv` arithmetic checks (computed per-joint-type via
+   `_JOINT_QPOS_SIZE`/`_JOINT_DOF_SIZE`, not hardcoded to free-joint sizes,
+   so a hinge- or ball-jointed scene object would also be handled correctly).
+2. **More serious**: when `default_pose` is a keyframe name, `Robot.build`
+   used to replace the entire `default_qpos` array with the keyframe's raw
+   `m.keyframe(name).qpos` wholesale. MuJoCo compile-time-pads a keyframe
+   authored for a smaller model (here, "stand" was authored before the box
+   existed) with zeros (position) / identity quaternion for any DOFs added
+   later — confirmed empirically, not assumed. Wholesale replacement would
+   therefore have silently reset the grasp box to world-origin (colliding
+   with the floor/robot) on every single env reset, since `default_qpos` is
+   broadcast to initialize `data.qpos` in full. Fixed: the keyframe now only
+   overwrites the robot's own qpos slots (canonical joints via `q_adr`, plus
+   the free-base root's 7-value block if `root_joint` is set) — any
+   `extra_joint_names` keep their MJCF-authored `qpos0` pose (the box's
+   `<body pos=".. .. ..">` in the scene file) untouched. Verified
+   behaviorally identical for every existing robot config (none use
+   `extra_joint_names`, so the keyframe still covers 100% of `default_qpos`
+   for them) — confirmed via the full test suite (102 passed, 0 regressions)
+   plus 4 new targeted tests in `tests/test_robot_build.py`.
+
+**Scene design** (`robots/g1/menagerie/scene_hands_grasp.xml`): kept in
+`menagerie/`, not `robots/g1/` as DESIGN.md's sketch suggested — MuJoCo
+resolves an included file's own `<compiler meshdir>` relative to the
+OUTERMOST file's directory once an `<include>` chain crosses a directory
+boundary, which broke mesh loading for a two-level nested include
+(`robots/g1/scene_hands.xml` -> `menagerie/scene_with_hands_torque.xml` ->
+`g1_with_hands_torque.xml`); same-directory nesting (as used everywhere
+else in `menagerie/`) has no such issue, so the grasp scene lives alongside
+what it includes instead. Table: a single solid box (no legs), top surface
+at z=0.5 (below the ~0.79m standing pelvis height, within right-arm reach
+when the shoulder/elbow extend forward+down) — one geom is enough for
+support/contact purposes, no need for a multi-part table model. Object: a
+6cm, 150g free-jointed box, within the hand's ~1.4-2.45 N*m finger torque
+budget; `condim=4` (+torsional friction) so a pinch grasp resists spinning
+in-hand, standard practice for small manipulated objects.
+
+Still pending: `envs/manipulation/grasp.py` task (reward terms, DR/command
+sampling, termination on object-below-table), tests, adversarial review,
+commit + push for the whole grasp effort.
+
 ## Phase 5 (2026-07-20)
 
 **Adversarial review (Workflow tool, 4 lenses — control math/JAX semantics,
